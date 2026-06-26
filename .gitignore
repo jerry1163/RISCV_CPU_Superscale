@@ -1,0 +1,71 @@
+# Python virtual environment
+.venv/
+
+# Vivado project cache and runs (generated files)
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.cache/
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.runs/
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.hw/
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.sim/
+RISCV_FPGA_TrueDualPort_Example/xsim.dir/
+
+# Vivado journal and log files
+RISCV_FPGA_TrueDualPort_Example/vivado*.jou
+RISCV_FPGA_TrueDualPort_Example/vivado*.log
+RISCV_FPGA_TrueDualPort_Example/vivado_*.zip
+*.backup.jou
+*.backup.log
+
+# Vivado IP generated files (keep XCI only)
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.srcs/sources_1/ip/*/simulation/
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.srcs/sources_1/ip/*/*_stub.v
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.srcs/sources_1/ip/*/*_stub.vhdl
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.srcs/sources_1/ip/*/*_sim_netlist.v
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.srcs/sources_1/ip/*/*_sim_netlist.vhdl
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.ip_user_files/sim_scripts/
+
+# Vivado simulation generated files
+*.wdb
+*.wcfg
+*.pb
+*.log
+hs_err*.log
+hs_err*.dmp
+webtalk*.jou
+webtalk*.log
+xvhdl.log
+xvhdl.pb
+dram_dump.txt
+
+# Vivado project user files
+RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.ip_user_files/README.txt
+
+# Vivado .Xil directory
+**/.Xil/
+
+# Synthesis and implementation generated reports
+*.dcp
+*.vds
+*_utilization_synth.*
+*_timing_summary_routed.*
+*_utilization_placed.*
+
+# Vivado temporary files
+*.rbt
+*.bit
+*.bin
+*.mcs
+*.prm
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# IDE files
+.vscode/
+*.swp
+*.swo
+*~
+/xsim.dir/
+*.pdf
+*.wdb
