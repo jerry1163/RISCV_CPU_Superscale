@@ -1,2 +1,3 @@
-create_clock -name clk_mul -period 5 [get_ports clk]
-create_clock -name clk -period 10 [get_ports CLK_FPGA]
+# Clock input is already constrained by clk_wiz_sys.xdc on top-level port CLK_FPGA.
+# This project no longer has a top-level port named clk, and duplicating CLK_FPGA
+# here overrides the clock wizard constraint in Vivado 2019.2.

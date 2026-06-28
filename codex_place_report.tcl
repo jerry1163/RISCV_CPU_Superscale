@@ -1,0 +1,5 @@
+open_checkpoint C:/fpga/RISCV_FPGA_TrueDualPort_Superscale/RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.runs/impl_1/riscv_mcu_tdpram_top_placed.dcp
+report_timing -delay_type max -max_paths 20 -nworst 1 -file C:/fpga/RISCV_FPGA_TrueDualPort_Superscale/RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.runs/impl_1/codex_post_place_timing_paths.rpt
+report_timing_summary -delay_type max -max_paths 20 -file C:/fpga/RISCV_FPGA_TrueDualPort_Superscale/RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.runs/impl_1/codex_post_place_timing_summary.rpt
+report_utilization -hierarchical -file C:/fpga/RISCV_FPGA_TrueDualPort_Superscale/RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.runs/impl_1/codex_post_place_util_hier.rpt
+exit 0

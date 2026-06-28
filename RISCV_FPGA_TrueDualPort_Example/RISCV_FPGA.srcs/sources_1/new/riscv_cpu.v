@@ -26,9 +26,12 @@ module riscv_cpu #(
     output data1_bram_rd_en
     );
 
+    // Synth-friendly OoO window: keep ROB deep for throughput, reduce IQ/SB CAM fanout for Vivado runtime.
     localparam integer ROB_SIZE = 32;
-    localparam integer IQ_SIZE  = 32;
+    localparam integer IQ_SIZE  = 24;
     localparam integer TAGW     = 5;
+    localparam integer SB_SIZE  = 16;
+    localparam integer SBW      = 4;
 
     localparam [6:0] OPC_LUI    = 7'b0110111;
     localparam [6:0] OPC_AUIPC  = 7'b0010111;
@@ -59,6 +62,16 @@ module riscv_cpu #(
     reg [bitwidth-1:0] pc_r;
     reg halted_r;
     reg branch_wait_r;
+    reg redirect_pending_r;
+    reg [bitwidth-1:0] redirect_pc_r;
+    reg rat_flush_valid_r;
+    reg [TAGW-1:0] rat_flush_tag_r;
+    reg [5:0] rat_flush_distance_r;
+    reg core_flush_valid_r;
+    reg [TAGW-1:0] core_flush_tag_r;
+    reg [5:0] core_flush_distance_r;
+    reg [5:0] core_flush_keep_rob_count_r;
+    reg [5:0] core_flush_keep_iq_count_r;
     reg [bitwidth-1:0] regs [0:31];
 
     (* keep = "true" *) reg [31:0] cycle_count_r;
@@ -66,8 +79,24 @@ module riscv_cpu #(
     (* keep = "true" *) reg [31:0] ooo_issue_count_r;
     (* keep = "true" *) reg [31:0] dispatch_count_r;
 
-    reg rat_valid [0:31];
-    reg [TAGW-1:0] rat_tag [0:31];
+    reg fe_valid_r;
+    reg [31:0] fe_pc_r;
+    reg [31:0] fe_pc_plus4_r;
+    reg [31:0] fe_pc_plus8_r;
+    reg [31:0] fe_inst0_r;
+    reg [31:0] fe_inst1_r;
+    reg fe_slot0_legal_r;
+    reg fe_slot1_legal_r;
+    reg fe_slot0_control_r;
+    reg fe_slot1_control_r;
+    reg fe_slot0_is_jal_r;
+    reg fe_slot1_is_jal_r;
+    reg fe_slot0_is_branch_r;
+    reg fe_slot1_is_branch_r;
+    reg [31:0] fe_slot0_jal_target_r;
+    reg [31:0] fe_slot1_jal_target_r;
+    reg [31:0] fe_slot0_branch_pred_pc_r;
+    reg [31:0] fe_slot1_branch_pred_pc_r;
 
     reg [TAGW-1:0] rob_head_r;
     reg [TAGW-1:0] rob_tail_r;
@@ -122,8 +151,81 @@ module riscv_cpu #(
     reg [1:0] load0_addr_lsb_r;
     reg [1:0] load1_addr_lsb_r;
 
+    reg ex0_valid_r;
+    reg ex1_valid_r;
+    reg [TAGW-1:0] ex0_rob_tag_r;
+    reg [TAGW-1:0] ex1_rob_tag_r;
+    reg [31:0] ex0_pc_r;
+    reg [31:0] ex1_pc_r;
+    reg [31:0] ex0_inst_r;
+    reg [31:0] ex1_inst_r;
+    reg [31:0] ex0_imm_r;
+    reg [31:0] ex1_imm_r;
+    reg [4:0] ex0_alu_op_r;
+    reg [4:0] ex1_alu_op_r;
+    reg [2:0] ex0_funct3_r;
+    reg [2:0] ex1_funct3_r;
+    reg [31:0] ex0_src1_r;
+    reg [31:0] ex1_src1_r;
+    reg [31:0] ex0_src2_r;
+    reg [31:0] ex1_src2_r;
+    reg ex0_dst_valid_r;
+    reg ex1_dst_valid_r;
+    reg ex0_is_load_r;
+    reg ex1_is_load_r;
+    reg ex0_is_store_r;
+    reg ex1_is_store_r;
+    reg ex0_is_branch_r;
+    reg ex1_is_branch_r;
+    reg ex0_is_jal_r;
+    reg ex1_is_jal_r;
+    reg ex0_is_jalr_r;
+    reg ex1_is_jalr_r;
+    reg ex0_is_lui_r;
+    reg ex1_is_lui_r;
+    reg ex0_is_auipc_r;
+    reg ex1_is_auipc_r;
+    reg ex0_predicted_r;
+    reg ex1_predicted_r;
+    reg [31:0] ex0_pred_next_pc_r;
+    reg [31:0] ex1_pred_next_pc_r;
+
+
+    wire [31:0] load0_value;
+    wire [31:0] load1_value;
+    wire exec0_load;
+    wire exec1_load;
+    wire exec0_store;
+    wire exec1_store;
+    wire exec0_control;
+    wire exec1_control;
+    wire [31:0] exec0_mem_addr;
+    wire [31:0] exec1_mem_addr;
+    wire exec0_branch_taken;
+    wire exec1_branch_taken;
+    wire [31:0] exec0_ctrl_next_pc;
+    wire [31:0] exec1_ctrl_next_pc;
+    wire exec0_redirect;
+    wire exec1_redirect;
+    wire [31:0] exec0_alu_result;
+    wire [31:0] exec1_alu_result;
+    wire [31:0] exec0_result;
+    wire [31:0] exec1_result;
+    wire ctrl_exec_valid;
+    wire ex0_wb_valid;
+    wire ex1_wb_valid;
+    wire [TAGW-1:0] ex0_wb_tag;
+    wire [TAGW-1:0] ex1_wb_tag;
+    wire [31:0] ex0_wb_value;
+    wire [31:0] ex1_wb_value;
+
+
     integer i;
     integer j;
+    integer r;
+    integer q;
+    integer s;
+    integer p;
 
     function [31:0] dec_imm;
         input [31:0] x;
@@ -330,14 +432,13 @@ module riscv_cpu #(
 
     function older_store_blocks_load;
         input [TAGW-1:0] tag;
-        input [31:0] load_addr;
         integer k;
         begin
+            // Conservative memory disambiguation: only unknown older stores block a load.
             older_store_blocks_load = 1'b0;
             for (k = 0; k < ROB_SIZE; k = k + 1) begin
-                if (rob_valid[k] && rob_is_store[k] && (rob_distance(k) < rob_distance(tag))) begin
-                    if (!rob_store_addr_valid[k]) older_store_blocks_load = 1'b1;
-                    else if (rob_store_addr[k][31:2] == load_addr[31:2]) older_store_blocks_load = 1'b1;
+                if (rob_valid[k] && rob_is_store[k] && !rob_store_addr_valid[k] && (rob_distance(k) < rob_distance(tag))) begin
+                    older_store_blocks_load = 1'b1;
                 end
             end
         end
@@ -352,71 +453,6 @@ module riscv_cpu #(
                 if (rob_valid[k] && !rob_done[k] && (rob_distance(k) < rob_distance(tag))) has_older_not_done = 1'b1;
         end
     endfunction
-
-    function src1_ready_fn;
-        input integer idx;
-        begin
-            src1_ready_fn = !iq_src1_tag_valid[idx] || rob_done[iq_src1_tag[idx]];
-        end
-    endfunction
-
-    function src2_ready_fn;
-        input integer idx;
-        begin
-            src2_ready_fn = !iq_src2_tag_valid[idx] || rob_done[iq_src2_tag[idx]];
-        end
-    endfunction
-
-    function [31:0] src1_value_fn;
-        input integer idx;
-        begin
-            src1_value_fn = iq_src1_tag_valid[idx] ? rob_value[iq_src1_tag[idx]] : iq_src1_value[idx];
-        end
-    endfunction
-
-    function [31:0] src2_value_fn;
-        input integer idx;
-        begin
-            src2_value_fn = iq_src2_tag_valid[idx] ? rob_value[iq_src2_tag[idx]] : iq_src2_value[idx];
-        end
-    endfunction
-
-    function iq_can_issue;
-        input integer idx;
-        begin
-            iq_can_issue = iq_valid[idx] && !iq_issued[idx] && src1_ready_fn(idx) && src2_ready_fn(idx) &&
-                           (!iq_is_load[idx] || !older_store_blocks_load(iq_rob_tag[idx], (src1_value_fn(idx) + iq_imm[idx])));
-        end
-    endfunction
-
-    task get_src;
-        input use_src;
-        input [4:0] rs;
-        output tag_valid;
-        output [TAGW-1:0] tag;
-        output [31:0] value;
-        begin
-            if (!use_src || (rs == 5'd0)) begin
-                tag_valid = 1'b0;
-                tag = 5'd0;
-                value = 32'd0;
-            end else if (rat_valid[rs]) begin
-                if (rob_done[rat_tag[rs]]) begin
-                    tag_valid = 1'b0;
-                    tag = 5'd0;
-                    value = rob_value[rat_tag[rs]];
-                end else begin
-                    tag_valid = 1'b1;
-                    tag = rat_tag[rs];
-                    value = 32'd0;
-                end
-            end else begin
-                tag_valid = 1'b0;
-                tag = 5'd0;
-                value = regs[rs];
-            end
-        end
-    endtask
 
     task fill_iq;
         input integer idx;
@@ -477,24 +513,141 @@ module riscv_cpu #(
             rob_store_addr[tag] <= 32'd0;
             rob_store_data[tag] <= 32'd0;
             rob_store_mask[tag] <= 4'd0;
-            rob_terminal[tag] <= terminal;
-        end
+            rob_terminal[tag] <= terminal;        end
     endtask
 
-    wire [31:0] slot0_pc = pc_r;
-    wire [31:0] slot1_pc = pc_r + 32'd4;
-    wire [4:0] slot0_rs1 = inst0[19:15];
-    wire [4:0] slot0_rs2 = inst0[24:20];
-    wire [4:0] slot0_rd  = inst0[11:7];
-    wire [4:0] slot1_rs1 = inst1[19:15];
-    wire [4:0] slot1_rs2 = inst1[24:20];
-    wire [4:0] slot1_rd  = inst1[11:7];
-    wire slot0_legal = legal_inst(inst0);
-    wire slot1_legal = legal_inst(inst1);
-    wire slot0_control = is_control(inst0);
-    wire slot1_control = is_control(inst1);
-    wire slot0_terminal = (slot0_pc == TERMINAL_PC) && (inst0 == 32'h00000f6f);
-    wire slot1_terminal = (slot1_pc == TERMINAL_PC) && (inst1 == 32'h00000f6f);
+
+    wire [31:0] slot0_inst = fe_inst0_r;
+    wire [31:0] slot1_inst = fe_inst1_r;
+    wire [31:0] slot0_pc = fe_pc_r;
+    wire [31:0] slot1_pc = fe_pc_plus4_r;
+    wire [31:0] raw_slot1_pc = pc_r + 32'd4;
+
+    wire fe_slot0_legal_pre;
+    wire fe_slot1_legal_pre;
+    wire fe_slot0_control_pre;
+    wire fe_slot1_control_pre;
+    wire fe_slot0_is_branch_pre;
+    wire fe_slot1_is_branch_pre;
+    wire fe_slot0_is_jal_pre;
+    wire fe_slot1_is_jal_pre;
+    wire fe_slot0_is_jalr_pre;
+    wire fe_slot1_is_jalr_pre;
+    wire fe_slot0_branch_taken_pre;
+    wire fe_slot1_branch_taken_pre;
+    wire [31:0] fe_slot0_jal_target_pre;
+    wire [31:0] fe_slot1_jal_target_pre;
+    wire [31:0] fe_slot0_branch_pred_pc_pre;
+    wire [31:0] fe_slot1_branch_pred_pc_pre;
+
+    riscv_ooo_frontend_decode u_fe_slot0_predecode(
+        .pc(pc_r),
+        .inst(inst0),
+        .legal(fe_slot0_legal_pre),
+        .is_control(fe_slot0_control_pre),
+        .is_branch(fe_slot0_is_branch_pre),
+        .is_jal(fe_slot0_is_jal_pre),
+        .is_jalr(fe_slot0_is_jalr_pre),
+        .branch_predict_taken(fe_slot0_branch_taken_pre),
+        .jal_target(fe_slot0_jal_target_pre),
+        .branch_pred_next_pc(fe_slot0_branch_pred_pc_pre)
+    );
+
+    riscv_ooo_frontend_decode u_fe_slot1_predecode(
+        .pc(raw_slot1_pc),
+        .inst(inst1),
+        .legal(fe_slot1_legal_pre),
+        .is_control(fe_slot1_control_pre),
+        .is_branch(fe_slot1_is_branch_pre),
+        .is_jal(fe_slot1_is_jal_pre),
+        .is_jalr(fe_slot1_is_jalr_pre),
+        .branch_predict_taken(fe_slot1_branch_taken_pre),
+        .jal_target(fe_slot1_jal_target_pre),
+        .branch_pred_next_pc(fe_slot1_branch_pred_pc_pre)
+    );
+    wire [4:0] slot0_rs1;
+    wire [4:0] slot0_rs2;
+    wire [4:0] slot0_rd;
+    wire [2:0] slot0_funct3;
+    wire [31:0] slot0_dec_imm;
+    wire [4:0] slot0_alu_op;
+    wire slot0_src1_valid;
+    wire slot0_src2_valid;
+    wire slot0_dst_valid;
+    wire slot0_legal;
+    wire slot0_control;
+    wire slot0_is_load;
+    wire slot0_is_store;
+    wire slot0_is_branch;
+    wire slot0_is_jal;
+    wire slot0_is_jalr;
+    wire slot0_is_lui;
+    wire slot0_is_auipc;
+    wire [4:0] slot1_rs1;
+    wire [4:0] slot1_rs2;
+    wire [4:0] slot1_rd;
+    wire [2:0] slot1_funct3;
+    wire [31:0] slot1_dec_imm;
+    wire [4:0] slot1_alu_op;
+    wire slot1_src1_valid;
+    wire slot1_src2_valid;
+    wire slot1_dst_valid;
+    wire slot1_legal;
+    wire slot1_control;
+    wire slot1_is_load;
+    wire slot1_is_store;
+    wire slot1_is_branch;
+    wire slot1_is_jal;
+    wire slot1_is_jalr;
+    wire slot1_is_lui;
+    wire slot1_is_auipc;
+
+    riscv_ooo_decode u_slot0_decode(
+        .inst(slot0_inst),
+        .rs1(slot0_rs1),
+        .rs2(slot0_rs2),
+        .rd(slot0_rd),
+        .funct3(slot0_funct3),
+        .imm(slot0_dec_imm),
+        .alu_op(slot0_alu_op),
+        .src1_valid(slot0_src1_valid),
+        .src2_valid(slot0_src2_valid),
+        .dst_valid(slot0_dst_valid),
+        .legal(slot0_legal),
+        .is_control(slot0_control),
+        .is_load(slot0_is_load),
+        .is_store(slot0_is_store),
+        .is_branch(slot0_is_branch),
+        .is_jal(slot0_is_jal),
+        .is_jalr(slot0_is_jalr),
+        .is_lui(slot0_is_lui),
+        .is_auipc(slot0_is_auipc)
+    );
+
+    riscv_ooo_decode u_slot1_decode(
+        .inst(slot1_inst),
+        .rs1(slot1_rs1),
+        .rs2(slot1_rs2),
+        .rd(slot1_rd),
+        .funct3(slot1_funct3),
+        .imm(slot1_dec_imm),
+        .alu_op(slot1_alu_op),
+        .src1_valid(slot1_src1_valid),
+        .src2_valid(slot1_src2_valid),
+        .dst_valid(slot1_dst_valid),
+        .legal(slot1_legal),
+        .is_control(slot1_control),
+        .is_load(slot1_is_load),
+        .is_store(slot1_is_store),
+        .is_branch(slot1_is_branch),
+        .is_jal(slot1_is_jal),
+        .is_jalr(slot1_is_jalr),
+        .is_lui(slot1_is_lui),
+        .is_auipc(slot1_is_auipc)
+    );
+
+    wire slot0_terminal = (slot0_pc == TERMINAL_PC) && (slot0_inst == 32'h00000f6f);
+    wire slot1_terminal = (slot1_pc == TERMINAL_PC) && (slot1_inst == 32'h00000f6f);
 
     reg [TAGW-1:0] free_iq0_r;
     reg [TAGW-1:0] free_iq1_r;
@@ -518,98 +671,166 @@ module riscv_cpu #(
         end
     end
 
-    wire rob_has_one_space = (rob_count_r < ROB_SIZE);
-    wire rob_has_two_space = (rob_count_r < (ROB_SIZE - 1));
-    wire iq_has_one_space  = free_iq0_found_r;
-    wire iq_has_two_space  = free_iq0_found_r && free_iq1_found_r;
-    wire [TAGW-1:0] dispatch_tag0 = rob_tail_r;
-    wire [TAGW-1:0] dispatch_tag1 = rob_tail_r + 5'd1;
+    reg [ROB_SIZE-1:0] rob_valid_bus;
+    reg [ROB_SIZE-1:0] rob_done_bus;
+    reg [ROB_SIZE-1:0] rob_terminal_bus;
+    reg [ROB_SIZE-1:0] rob_is_store_bus;
+    reg [ROB_SIZE*32-1:0] rob_value_bus;
+    always @(*) begin
+        for (p = 0; p < ROB_SIZE; p = p + 1) begin
+            rob_valid_bus[p] = rob_valid[p];
+            rob_done_bus[p] = rob_done[p];
+            rob_terminal_bus[p] = rob_terminal[p];
+            rob_is_store_bus[p] = rob_is_store[p];
+            rob_value_bus[p*32 +: 32] = rob_value[p];
+        end
+    end
 
-reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
+    wire rat_s0_s1_tv;
+    wire rat_s0_s2_tv;
+    wire rat_s1_s1_tv;
+    wire rat_s1_s2_tv;
+    wire [TAGW-1:0] rat_s0_s1_tag;
+    wire [TAGW-1:0] rat_s0_s2_tag;
+    wire [TAGW-1:0] rat_s1_s1_tag;
+    wire [TAGW-1:0] rat_s1_s2_tag;
+    wire [31:0] rat_s0_s1_val;
+    wire [31:0] rat_s0_s2_val;
+    wire [31:0] rat_s1_s1_val;
+    wire [31:0] rat_s1_s2_val;
+    wire [TAGW-1:0] dispatch_tag0;
+    wire [TAGW-1:0] dispatch_tag1;
+
+    reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
     reg [TAGW-1:0] s0_s1_tag, s0_s2_tag, s1_s1_tag, s1_s2_tag;
     reg [31:0] s0_s1_val, s0_s2_val, s1_s1_val, s1_s2_val;
     always @(*) begin
-        s0_s1_tv = (cycle_count_r[0] & 1'b0);
-        get_src(src1_valid(inst0), slot0_rs1, s0_s1_tv, s0_s1_tag, s0_s1_val);
-        get_src(src2_valid(inst0), slot0_rs2, s0_s2_tv, s0_s2_tag, s0_s2_val);
-        get_src(src1_valid(inst1), slot1_rs1, s1_s1_tv, s1_s1_tag, s1_s1_val);
-        get_src(src2_valid(inst1), slot1_rs2, s1_s2_tv, s1_s2_tag, s1_s2_val);
-        if (dst_valid(inst0) && (slot0_rd != 5'd0) && src1_valid(inst1) && (slot0_rd == slot1_rs1)) begin
+        s0_s1_tv = rat_s0_s1_tv;
+        s0_s1_tag = rat_s0_s1_tag;
+        s0_s1_val = rat_s0_s1_val;
+        s0_s2_tv = rat_s0_s2_tv;
+        s0_s2_tag = rat_s0_s2_tag;
+        s0_s2_val = rat_s0_s2_val;
+        s1_s1_tv = rat_s1_s1_tv;
+        s1_s1_tag = rat_s1_s1_tag;
+        s1_s1_val = rat_s1_s1_val;
+        s1_s2_tv = rat_s1_s2_tv;
+        s1_s2_tag = rat_s1_s2_tag;
+        s1_s2_val = rat_s1_s2_val;
+        if (slot0_dst_valid && (slot0_rd != 5'd0) && slot1_src1_valid && (slot0_rd == slot1_rs1)) begin
             s1_s1_tv = 1'b1;
             s1_s1_tag = dispatch_tag0;
             s1_s1_val = 32'd0;
         end
-        if (dst_valid(inst0) && (slot0_rd != 5'd0) && src2_valid(inst1) && (slot0_rd == slot1_rs2)) begin
+        if (slot0_dst_valid && (slot0_rd != 5'd0) && slot1_src2_valid && (slot0_rd == slot1_rs2)) begin
             s1_s2_tv = 1'b1;
             s1_s2_tag = dispatch_tag0;
             s1_s2_val = 32'd0;
         end
     end
 
-    wire slot0_is_branch = (inst0[6:0] == OPC_BRANCH);
-    wire slot0_is_jal    = (inst0[6:0] == OPC_JAL);
-    wire slot0_is_jalr   = (inst0[6:0] == OPC_JALR);
-    wire slot1_is_branch = (inst1[6:0] == OPC_BRANCH);
-    wire slot1_is_jal    = (inst1[6:0] == OPC_JAL);
-    wire slot1_is_jalr   = (inst1[6:0] == OPC_JALR);
+    wire slot0_fetch_legal = fe_slot0_legal_r;
+    wire slot1_fetch_legal = fe_slot1_legal_r;
+    wire slot0_fetch_control = fe_slot0_control_r;
+    wire slot1_fetch_control = fe_slot1_control_r;
+    wire slot0_fast_control = fe_slot0_is_jal_r;
+    wire slot1_fast_control = fe_slot1_is_jal_r;
+    wire [31:0] slot0_fast_next_pc = fe_slot0_jal_target_r;
+    wire [31:0] slot1_fast_next_pc = fe_slot1_jal_target_r;
+    wire [31:0] slot0_fast_result = fe_pc_plus4_r;
+    wire [31:0] slot1_fast_result = fe_pc_plus8_r;
+    wire [31:0] slot0_branch_pred_next_pc = fe_slot0_branch_pred_pc_r;
+    wire [31:0] slot1_branch_pred_next_pc = fe_slot1_branch_pred_pc_r;
+    wire rob_has_one_space = (rob_count_r < ROB_SIZE);
+    wire rob_has_two_space = (rob_count_r <= (ROB_SIZE - 2));
+    wire iq_has_one_space = free_iq0_found_r;
+    wire iq_has_two_space = free_iq0_found_r && free_iq1_found_r;
+    assign dispatch_tag0 = rob_tail_r;
+    assign dispatch_tag1 = rob_tail_r + 5'd1;
 
-    wire slot0_fast_control = slot0_control && (slot0_is_jal || (slot0_is_jalr && !s0_s1_tv) || (slot0_is_branch && !s0_s1_tv && !s0_s2_tv));
-    wire slot1_fast_control = slot1_control && (slot1_is_jal || (slot1_is_jalr && !s1_s1_tv) || (slot1_is_branch && !s1_s1_tv && !s1_s2_tv));
-    wire slot0_fast_branch_taken = slot0_is_branch && branch_taken(inst0[14:12], s0_s1_val, s0_s2_val);
-    wire slot1_fast_branch_taken = slot1_is_branch && branch_taken(inst1[14:12], s1_s1_val, s1_s2_val);
-    wire [31:0] slot0_fast_next_pc = slot0_is_jal  ? (slot0_pc + dec_imm(inst0)) :
-                                      slot0_is_jalr ? ((s0_s1_val + dec_imm(inst0)) & 32'hfffffffe) :
-                                      (slot0_fast_branch_taken ? (slot0_pc + dec_imm(inst0)) : (slot0_pc + 32'd4));
-    wire [31:0] slot1_fast_next_pc = slot1_is_jal  ? (slot1_pc + dec_imm(inst1)) :
-                                      slot1_is_jalr ? ((s1_s1_val + dec_imm(inst1)) & 32'hfffffffe) :
-                                      (slot1_fast_branch_taken ? (slot1_pc + dec_imm(inst1)) : (slot1_pc + 32'd4));
-    wire [31:0] slot0_fast_result = (slot0_is_jal || slot0_is_jalr) ? (slot0_pc + 32'd4) : 32'd0;
-    wire [31:0] slot1_fast_result = (slot1_is_jal || slot1_is_jalr) ? (slot1_pc + 32'd4) : 32'd0;
-    wire [31:0] slot0_dec_imm = dec_imm(inst0);
-    wire [31:0] slot1_dec_imm = dec_imm(inst1);
-    wire slot0_branch_predict_taken = slot0_is_branch && !slot0_dec_imm[31];
-    wire slot1_branch_predict_taken = slot1_is_branch && !slot1_dec_imm[31];
-    wire [31:0] slot0_branch_pred_next_pc = slot0_branch_predict_taken ? (slot0_pc + slot0_dec_imm) : (slot0_pc + 32'd4);
-    wire [31:0] slot1_branch_pred_next_pc = slot1_branch_predict_taken ? (slot1_pc + slot1_dec_imm) : (slot1_pc + 32'd4);
-
-    wire dispatch0_valid = rst_n && !halted_r && !branch_wait_r && rob_has_one_space && iq_has_one_space && slot0_legal;
+    wire dispatch0_valid = rst_n && fe_valid_r && !halted_r && !branch_wait_r && rob_has_one_space && iq_has_one_space && slot0_fetch_legal;
     wire slot0_fast_fallthrough = slot0_fast_control && (slot0_fast_next_pc == slot1_pc);
-    wire slot0_allows_slot1 = !slot0_control || slot0_fast_fallthrough;
-    wire dispatch1_valid = dispatch0_valid && slot0_allows_slot1 && rob_has_two_space && iq_has_two_space && slot1_legal;
+    wire slot0_allows_slot1 = !slot0_fetch_control || slot0_fast_fallthrough;
+    wire dispatch1_valid = dispatch0_valid && slot0_allows_slot1 && rob_has_two_space && iq_has_two_space && slot1_fetch_legal;
     wire [1:0] dispatch_width = {1'b0, dispatch0_valid} + {1'b0, dispatch1_valid};
 
     wire dispatch0_fast_control = dispatch0_valid && slot0_fast_control;
-
     wire dispatch1_fast_control = dispatch1_valid && slot1_fast_control;
-    wire dispatch0_pred_branch = dispatch0_valid && slot0_is_branch && !slot0_fast_control;
-    wire dispatch1_pred_branch = dispatch1_valid && slot1_is_branch && !slot1_fast_control;
+    wire dispatch0_pred_branch = dispatch0_valid && fe_slot0_is_branch_r && !slot0_fast_control;
+    wire dispatch1_pred_branch = dispatch1_valid && fe_slot1_is_branch_r && !slot1_fast_control;
     wire dispatch0_to_iq = dispatch0_valid && !dispatch0_fast_control;
     wire dispatch1_to_iq = dispatch1_valid && !dispatch1_fast_control;
     wire [1:0] iq_dispatch_width = {1'b0, dispatch0_to_iq} + {1'b0, dispatch1_to_iq};
 
-    wire [TAGW-1:0] rob_head_plus1 = rob_head_r + 5'd1;
-    wire [TAGW-1:0] rob_head_plus2 = rob_head_r + 5'd2;
-    wire [TAGW-1:0] rob_head_plus3 = rob_head_r + 5'd3;
-    wire commit0_ready = rob_valid[rob_head_r] && rob_done[rob_head_r];
-    wire commit0_terminal = commit0_ready && rob_terminal[rob_head_r];
-    wire commit0_retire = commit0_ready && !rob_terminal[rob_head_r];
-    wire commit1_ready = commit0_retire && rob_valid[rob_head_plus1] && rob_done[rob_head_plus1];
-    wire commit1_terminal = commit1_ready && rob_terminal[rob_head_plus1];
-    wire commit1_retire = commit1_ready && !rob_terminal[rob_head_plus1];
-    wire commit2_ready = commit1_retire && rob_valid[rob_head_plus2] && rob_done[rob_head_plus2];
-    wire commit2_terminal = commit2_ready && rob_terminal[rob_head_plus2];
-    wire commit2_retire = commit2_ready && !rob_terminal[rob_head_plus2];
-    wire commit3_ready = commit2_retire && rob_valid[rob_head_plus3] && rob_done[rob_head_plus3];
-    wire commit3_terminal = commit3_ready && rob_terminal[rob_head_plus3];
-    wire commit3_retire = commit3_ready && !rob_terminal[rob_head_plus3];
-    wire [2:0] commit_width = {2'b0, commit0_retire} + {2'b0, commit1_retire} + {2'b0, commit2_retire} + {2'b0, commit3_retire};
+    wire [TAGW-1:0] rob_head_plus1;
+    wire [TAGW-1:0] rob_head_plus2;
+    wire [TAGW-1:0] rob_head_plus3;
+    wire commit0_ready;
+    wire commit0_terminal;
+    wire commit0_retire;
+    wire commit1_ready;
+    wire commit1_terminal;
+    wire commit1_retire;
+    wire commit2_ready;
+    wire commit2_terminal;
+    wire commit2_retire;
+    wire commit3_ready;
+    wire commit3_terminal;
+    wire commit3_retire;
+    wire [2:0] commit_width;
+    wire commit0_store;
+    wire commit1_store;
+    wire commit2_store;
+    wire commit3_store;
 
+    riscv_ooo_commit4 #(
+        .ROB_SIZE(ROB_SIZE),
+        .TAGW(TAGW)
+    ) u_commit4(
+        .rob_head(rob_head_r),
+        .rob_valid_bus(rob_valid_bus),
+        .rob_done_bus(rob_done_bus),
+        .rob_terminal_bus(rob_terminal_bus),
+        .rob_is_store_bus(rob_is_store_bus),
+        .rob_head_plus1(rob_head_plus1),
+        .rob_head_plus2(rob_head_plus2),
+        .rob_head_plus3(rob_head_plus3),
+        .commit0_ready(commit0_ready),
+        .commit0_terminal(commit0_terminal),
+        .commit0_retire(commit0_retire),
+        .commit1_ready(commit1_ready),
+        .commit1_terminal(commit1_terminal),
+        .commit1_retire(commit1_retire),
+        .commit2_ready(commit2_ready),
+        .commit2_terminal(commit2_terminal),
+        .commit2_retire(commit2_retire),
+        .commit3_ready(commit3_ready),
+        .commit3_terminal(commit3_terminal),
+        .commit3_retire(commit3_retire),
+        .commit_width(commit_width),
+        .commit0_store(commit0_store),
+        .commit1_store(commit1_store),
+        .commit2_store(commit2_store),
+        .commit3_store(commit3_store)
+    );
+
+    wire [IQ_SIZE*30-1:0] sb_query_addr_bus = {IQ_SIZE*30{1'b0}};
+    wire [IQ_SIZE-1:0] sb_query_block;
     reg issue0_sel_r;
     reg issue1_sel_r;
     reg [TAGW-1:0] issue_idx0_r;
     reg [TAGW-1:0] issue_idx1_r;
     reg issue0_ooo_r;
     reg issue1_ooo_r;
+    reg issue_pipe0_valid_r;
+    reg issue_pipe1_valid_r;
+    reg [TAGW-1:0] issue_pipe_idx0_r;
+    reg [TAGW-1:0] issue_pipe_idx1_r;
+    reg issue_pipe0_ooo_r;
+    reg issue_pipe1_ooo_r;
+    reg scan_src1_ready_r;
+    reg scan_src2_ready_r;
+    reg [5:0] flush_iq_keep_count_r;
     always @(*) begin
         issue0_sel_r = (cycle_count_r[0] & 1'b0);
         issue1_sel_r = 1'b0;
@@ -617,89 +838,381 @@ reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
         issue_idx1_r = 5'd0;
         issue0_ooo_r = 1'b0;
         issue1_ooo_r = 1'b0;
-        for (j = 0; j < IQ_SIZE; j = j + 1) begin
-            if (iq_can_issue(j)) begin
+        scan_src1_ready_r = 1'b0;
+        scan_src2_ready_r = 1'b0;
+        for (s = 0; s < IQ_SIZE; s = s + 1) begin
+            scan_src1_ready_r = !iq_src1_tag_valid[s] || rob_done[iq_src1_tag[s]] ||
+                                (ex0_wb_valid && (ex0_wb_tag == iq_src1_tag[s])) ||
+                                (ex1_wb_valid && (ex1_wb_tag == iq_src1_tag[s])) ||
+                                (load0_valid_r && (load0_tag_r == iq_src1_tag[s])) ||
+                                (load1_valid_r && (load1_tag_r == iq_src1_tag[s]));
+            scan_src2_ready_r = !iq_src2_tag_valid[s] || rob_done[iq_src2_tag[s]] ||
+                                (ex0_wb_valid && (ex0_wb_tag == iq_src2_tag[s])) ||
+                                (ex1_wb_valid && (ex1_wb_tag == iq_src2_tag[s])) ||
+                                (load0_valid_r && (load0_tag_r == iq_src2_tag[s])) ||
+                                (load1_valid_r && (load1_tag_r == iq_src2_tag[s]));
+            if (iq_valid[s] && !iq_issued[s] &&
+                !(issue_pipe0_valid_r && (s == issue_pipe_idx0_r)) &&
+                !(issue_pipe1_valid_r && (s == issue_pipe_idx1_r)) &&
+                scan_src1_ready_r && scan_src2_ready_r &&
+                (!iq_is_load[s] || !older_store_blocks_load(iq_rob_tag[s]))) begin
                 if (!issue0_sel_r) begin
                     issue0_sel_r = 1'b1;
-                    issue_idx0_r = j;
-                    issue0_ooo_r = has_older_not_done(iq_rob_tag[j]);
-                end else if (!issue1_sel_r && (j != issue_idx0_r)) begin
+                    issue_idx0_r = s;
+                    issue0_ooo_r = has_older_not_done(iq_rob_tag[s]);
+                end else if (!issue1_sel_r && (s != issue_idx0_r)) begin
                     issue1_sel_r = 1'b1;
-                    issue_idx1_r = j;
-                    issue1_ooo_r = has_older_not_done(iq_rob_tag[j]);
+                    issue_idx1_r = s;
+                    issue1_ooo_r = has_older_not_done(iq_rob_tag[s]);
                 end
             end
         end
     end
+    wire issue_select_can_accept = !core_flush_valid_r;
+    wire issue_pipe_can_accept = !core_flush_valid_r;
+    wire issue0 = issue_pipe0_valid_r && issue_pipe_can_accept;
+    wire issue1 = issue_pipe1_valid_r && issue_pipe_can_accept;
+    wire [TAGW-1:0] issue0_idx = issue_pipe_idx0_r;
+    wire [TAGW-1:0] issue1_idx = issue_pipe_idx1_r;
 
-    wire issue0 = issue0_sel_r;
-    wire issue1 = issue1_sel_r;
-    wire [31:0] exec0_src1 = src1_value_fn(issue_idx0_r) ^ {32{cycle_count_r[0] & 1'b0}};
-    wire [31:0] exec0_src2 = src2_value_fn(issue_idx0_r) ^ {32{cycle_count_r[0] & 1'b0}};
-    wire [31:0] exec1_src1 = src1_value_fn(issue_idx1_r) ^ {32{cycle_count_r[0] & 1'b0}};
-    wire [31:0] exec1_src2 = src2_value_fn(issue_idx1_r) ^ {32{cycle_count_r[0] & 1'b0}};
-    wire [31:0] exec0_alu_a = iq_is_lui[issue_idx0_r] ? 32'b0 : ((iq_is_auipc[issue_idx0_r] || iq_is_jal[issue_idx0_r]) ? iq_pc[issue_idx0_r] : exec0_src1);
-    wire [31:0] exec1_alu_a = iq_is_lui[issue_idx1_r] ? 32'b0 : ((iq_is_auipc[issue_idx1_r] || iq_is_jal[issue_idx1_r]) ? iq_pc[issue_idx1_r] : exec1_src1);
-    wire [31:0] exec0_alu_b = ((iq_inst[issue_idx0_r][6:0] == OPC_OP) || iq_is_branch[issue_idx0_r]) ? exec0_src2 : iq_imm[issue_idx0_r];
-    wire [31:0] exec1_alu_b = ((iq_inst[issue_idx1_r][6:0] == OPC_OP) || iq_is_branch[issue_idx1_r]) ? exec1_src2 : iq_imm[issue_idx1_r];
-    wire [31:0] exec0_alu_result = alu_exec(iq_alu_op[issue_idx0_r], exec0_alu_a, exec0_alu_b);
-    wire [31:0] exec1_alu_result = alu_exec(iq_alu_op[issue_idx1_r], exec1_alu_a, exec1_alu_b);
-    wire exec0_load = issue0 && iq_is_load[issue_idx0_r];
-    wire exec1_load = issue1 && iq_is_load[issue_idx1_r];
-    wire exec0_store = issue0 && iq_is_store[issue_idx0_r];
-    wire exec1_store = issue1 && iq_is_store[issue_idx1_r];
-    wire exec0_control = issue0 && (iq_is_branch[issue_idx0_r] || iq_is_jal[issue_idx0_r] || iq_is_jalr[issue_idx0_r]);
-    wire exec1_control = issue1 && (iq_is_branch[issue_idx1_r] || iq_is_jal[issue_idx1_r] || iq_is_jalr[issue_idx1_r]);
-    wire [31:0] exec0_mem_addr = exec0_src1 + iq_imm[issue_idx0_r];
-    wire [31:0] exec1_mem_addr = exec1_src1 + iq_imm[issue_idx1_r];
-    wire exec0_branch_taken = iq_is_branch[issue_idx0_r] && branch_taken(iq_funct3[issue_idx0_r], exec0_src1, exec0_src2);
-    wire exec1_branch_taken = iq_is_branch[issue_idx1_r] && branch_taken(iq_funct3[issue_idx1_r], exec1_src1, exec1_src2);
-    wire [31:0] exec0_ctrl_next_pc = iq_is_jal[issue_idx0_r] ? (iq_pc[issue_idx0_r] + iq_imm[issue_idx0_r]) : (iq_is_jalr[issue_idx0_r] ? ((exec0_src1 + iq_imm[issue_idx0_r]) & 32'hfffffffe) : (exec0_branch_taken ? (iq_pc[issue_idx0_r] + iq_imm[issue_idx0_r]) : (iq_pc[issue_idx0_r] + 32'd4)));
-    wire [31:0] exec1_ctrl_next_pc = iq_is_jal[issue_idx1_r] ? (iq_pc[issue_idx1_r] + iq_imm[issue_idx1_r]) : (iq_is_jalr[issue_idx1_r] ? ((exec1_src1 + iq_imm[issue_idx1_r]) & 32'hfffffffe) : (exec1_branch_taken ? (iq_pc[issue_idx1_r] + iq_imm[issue_idx1_r]) : (iq_pc[issue_idx1_r] + 32'd4)));
-    wire exec0_redirect = exec0_control && (!iq_predicted[issue_idx0_r] || (exec0_ctrl_next_pc != iq_pred_next_pc[issue_idx0_r]));
-    wire exec1_redirect = exec1_control && (!iq_predicted[issue_idx1_r] || (exec1_ctrl_next_pc != iq_pred_next_pc[issue_idx1_r]));
-    wire ctrl_exec_valid = exec0_redirect || exec1_redirect;
-    wire [31:0] ctrl_exec_next_pc = exec0_redirect ? exec0_ctrl_next_pc : exec1_ctrl_next_pc;
-    wire [31:0] pc_after_dispatch = dispatch1_fast_control ? slot1_fast_next_pc :
+    wire issue0_s1_tv = iq_src1_tag_valid[issue0_idx];
+    wire issue0_s2_tv = iq_src2_tag_valid[issue0_idx];
+    wire issue1_s1_tv = iq_src1_tag_valid[issue1_idx];
+    wire issue1_s2_tv = iq_src2_tag_valid[issue1_idx];
+    wire [TAGW-1:0] issue0_s1_tag = iq_src1_tag[issue0_idx];
+    wire [TAGW-1:0] issue0_s2_tag = iq_src2_tag[issue0_idx];
+    wire [TAGW-1:0] issue1_s1_tag = iq_src1_tag[issue1_idx];
+    wire [TAGW-1:0] issue1_s2_tag = iq_src2_tag[issue1_idx];
+    wire issue0_s1_ex0_hit = issue0_s1_tv && ex0_wb_valid && (ex0_wb_tag == issue0_s1_tag);
+    wire issue0_s1_ex1_hit = issue0_s1_tv && ex1_wb_valid && (ex1_wb_tag == issue0_s1_tag);
+    wire issue0_s1_ld0_hit = issue0_s1_tv && load0_valid_r && (load0_tag_r == issue0_s1_tag);
+    wire issue0_s1_ld1_hit = issue0_s1_tv && load1_valid_r && (load1_tag_r == issue0_s1_tag);
+    wire issue0_s2_ex0_hit = issue0_s2_tv && ex0_wb_valid && (ex0_wb_tag == issue0_s2_tag);
+    wire issue0_s2_ex1_hit = issue0_s2_tv && ex1_wb_valid && (ex1_wb_tag == issue0_s2_tag);
+    wire issue0_s2_ld0_hit = issue0_s2_tv && load0_valid_r && (load0_tag_r == issue0_s2_tag);
+    wire issue0_s2_ld1_hit = issue0_s2_tv && load1_valid_r && (load1_tag_r == issue0_s2_tag);
+    wire issue1_s1_ex0_hit = issue1_s1_tv && ex0_wb_valid && (ex0_wb_tag == issue1_s1_tag);
+    wire issue1_s1_ex1_hit = issue1_s1_tv && ex1_wb_valid && (ex1_wb_tag == issue1_s1_tag);
+    wire issue1_s1_ld0_hit = issue1_s1_tv && load0_valid_r && (load0_tag_r == issue1_s1_tag);
+    wire issue1_s1_ld1_hit = issue1_s1_tv && load1_valid_r && (load1_tag_r == issue1_s1_tag);
+    wire issue1_s2_ex0_hit = issue1_s2_tv && ex0_wb_valid && (ex0_wb_tag == issue1_s2_tag);
+    wire issue1_s2_ex1_hit = issue1_s2_tv && ex1_wb_valid && (ex1_wb_tag == issue1_s2_tag);
+    wire issue1_s2_ld0_hit = issue1_s2_tv && load0_valid_r && (load0_tag_r == issue1_s2_tag);
+    wire issue1_s2_ld1_hit = issue1_s2_tv && load1_valid_r && (load1_tag_r == issue1_s2_tag);
+    wire [31:0] issue0_src1 = !issue0_s1_tv ? iq_src1_value[issue0_idx] :
+                               (issue0_s1_ex0_hit ? ex0_wb_value :
+                               (issue0_s1_ex1_hit ? ex1_wb_value :
+                               (issue0_s1_ld0_hit ? load0_value :
+                               (issue0_s1_ld1_hit ? load1_value : rob_value[issue0_s1_tag]))));
+    wire [31:0] issue0_src2 = !issue0_s2_tv ? iq_src2_value[issue0_idx] :
+                               (issue0_s2_ex0_hit ? ex0_wb_value :
+                               (issue0_s2_ex1_hit ? ex1_wb_value :
+                               (issue0_s2_ld0_hit ? load0_value :
+                               (issue0_s2_ld1_hit ? load1_value : rob_value[issue0_s2_tag]))));
+    wire [31:0] issue1_src1 = !issue1_s1_tv ? iq_src1_value[issue1_idx] :
+                               (issue1_s1_ex0_hit ? ex0_wb_value :
+                               (issue1_s1_ex1_hit ? ex1_wb_value :
+                               (issue1_s1_ld0_hit ? load0_value :
+                               (issue1_s1_ld1_hit ? load1_value : rob_value[issue1_s1_tag]))));
+    wire [31:0] issue1_src2 = !issue1_s2_tv ? iq_src2_value[issue1_idx] :
+                               (issue1_s2_ex0_hit ? ex0_wb_value :
+                               (issue1_s2_ex1_hit ? ex1_wb_value :
+                               (issue1_s2_ld0_hit ? load0_value :
+                               (issue1_s2_ld1_hit ? load1_value : rob_value[issue1_s2_tag]))));
+    wire [31:0] exec0_src1 = ex0_src1_r;
+    wire [31:0] exec0_src2 = ex0_src2_r;
+    wire [31:0] exec1_src1 = ex1_src1_r;
+    wire [31:0] exec1_src2 = ex1_src2_r;
+
+    riscv_ooo_exec_lane u_exec0(
+        .issue(ex0_valid_r),
+        .pc(ex0_pc_r),
+        .inst(ex0_inst_r),
+        .imm(ex0_imm_r),
+        .alu_op(ex0_alu_op_r),
+        .funct3(ex0_funct3_r),
+        .src1(exec0_src1),
+        .src2(exec0_src2),
+        .is_load(ex0_is_load_r),
+        .is_store(ex0_is_store_r),
+        .is_branch(ex0_is_branch_r),
+        .is_jal(ex0_is_jal_r),
+        .is_jalr(ex0_is_jalr_r),
+        .is_lui(ex0_is_lui_r),
+        .is_auipc(ex0_is_auipc_r),
+        .predicted(ex0_predicted_r),
+        .pred_next_pc(ex0_pred_next_pc_r),
+        .load(exec0_load),
+        .store(exec0_store),
+        .control(exec0_control),
+        .mem_addr(exec0_mem_addr),
+        .branch_taken(exec0_branch_taken),
+        .ctrl_next_pc(exec0_ctrl_next_pc),
+        .redirect(exec0_redirect),
+        .alu_result(exec0_alu_result),
+        .result(exec0_result)
+    );
+
+    riscv_ooo_exec_lane u_exec1(
+        .issue(ex1_valid_r),
+        .pc(ex1_pc_r),
+        .inst(ex1_inst_r),
+        .imm(ex1_imm_r),
+        .alu_op(ex1_alu_op_r),
+        .funct3(ex1_funct3_r),
+        .src1(exec1_src1),
+        .src2(exec1_src2),
+        .is_load(ex1_is_load_r),
+        .is_store(ex1_is_store_r),
+        .is_branch(ex1_is_branch_r),
+        .is_jal(ex1_is_jal_r),
+        .is_jalr(ex1_is_jalr_r),
+        .is_lui(ex1_is_lui_r),
+        .is_auipc(ex1_is_auipc_r),
+        .predicted(ex1_predicted_r),
+        .pred_next_pc(ex1_pred_next_pc_r),
+        .load(exec1_load),
+        .store(exec1_store),
+        .control(exec1_control),
+        .mem_addr(exec1_mem_addr),
+        .branch_taken(exec1_branch_taken),
+        .ctrl_next_pc(exec1_ctrl_next_pc),
+        .redirect(exec1_redirect),
+        .alu_result(exec1_alu_result),
+        .result(exec1_result)
+    );
+
+    wire ex0_redirect_seen = ex0_valid_r && exec0_redirect;
+    wire ex1_redirect_seen = ex1_valid_r && exec1_redirect;
+    wire ex0_redirect_older = ex0_redirect_seen && (!ex1_redirect_seen || (rob_distance(ex0_rob_tag_r) <= rob_distance(ex1_rob_tag_r)));
+    assign ctrl_exec_valid = !core_flush_valid_r && (ex0_redirect_seen || ex1_redirect_seen);
+    wire flush_busy = core_flush_valid_r;
+    wire [TAGW-1:0] flush_tag = ex0_redirect_older ? ex0_rob_tag_r : ex1_rob_tag_r;
+    wire [5:0] flush_distance = rob_distance(flush_tag);
+    wire [5:0] flush_keep_rob_count = flush_distance + 6'd1;
+    wire [31:0] ctrl_exec_next_pc = ex0_redirect_older ? exec0_ctrl_next_pc : exec1_ctrl_next_pc;
+    wire exec_flush_active = ctrl_exec_valid || core_flush_valid_r;
+    wire [5:0] exec_active_flush_distance = ctrl_exec_valid ? flush_distance : core_flush_distance_r;
+    wire ex0_flush_keep = !exec_flush_active || (rob_distance(ex0_rob_tag_r) <= exec_active_flush_distance);
+    wire ex1_flush_keep = !exec_flush_active || (rob_distance(ex1_rob_tag_r) <= exec_active_flush_distance);
+    wire ex0_accept = ex0_valid_r && ex0_flush_keep;
+    wire ex1_accept = ex1_valid_r && ex1_flush_keep;
+
+    assign ex0_wb_valid = ex0_accept && ex0_dst_valid_r && !exec0_load && !exec0_store;
+    assign ex1_wb_valid = ex1_accept && ex1_dst_valid_r && !exec1_load && !exec1_store;
+    assign ex0_wb_tag = ex0_rob_tag_r;
+    assign ex1_wb_tag = ex1_rob_tag_r;
+    assign ex0_wb_value = exec0_result;
+    assign ex1_wb_value = exec1_result;
+    riscv_ooo_rat #(
+        .ROB_SIZE(ROB_SIZE),
+        .TAGW(TAGW)
+    ) u_rat(
+        .clk(clk),
+        .rst_n(rst_n),
+        .update_en(!halted_r),
+        .rob_done_bus(rob_done_bus),
+        .rob_value_bus(rob_value_bus),
+        .src0_use(slot0_src1_valid),
+        .src0_rs(slot0_rs1),
+        .src0_arch_value(regs[slot0_rs1]),
+        .src0_tag_valid(rat_s0_s1_tv),
+        .src0_tag(rat_s0_s1_tag),
+        .src0_value(rat_s0_s1_val),
+        .src1_use(slot0_src2_valid),
+        .src1_rs(slot0_rs2),
+        .src1_arch_value(regs[slot0_rs2]),
+        .src1_tag_valid(rat_s0_s2_tv),
+        .src1_tag(rat_s0_s2_tag),
+        .src1_value(rat_s0_s2_val),
+        .src2_use(slot1_src1_valid),
+        .src2_rs(slot1_rs1),
+        .src2_arch_value(regs[slot1_rs1]),
+        .src2_tag_valid(rat_s1_s1_tv),
+        .src2_tag(rat_s1_s1_tag),
+        .src2_value(rat_s1_s1_val),
+        .src3_use(slot1_src2_valid),
+        .src3_rs(slot1_rs2),
+        .src3_arch_value(regs[slot1_rs2]),
+        .src3_tag_valid(rat_s1_s2_tv),
+        .src3_tag(rat_s1_s2_tag),
+        .src3_value(rat_s1_s2_val),
+        .commit0_valid(!flush_busy && commit0_retire && rob_dst_valid[rob_head_r]),
+        .commit0_rd(rob_rd[rob_head_r]),
+        .commit0_tag(rob_head_r),
+        .commit1_valid(!flush_busy && commit1_retire && rob_dst_valid[rob_head_plus1]),
+        .commit1_rd(rob_rd[rob_head_plus1]),
+        .commit1_tag(rob_head_plus1),
+        .commit2_valid(!flush_busy && commit2_retire && rob_dst_valid[rob_head_plus2]),
+        .commit2_rd(rob_rd[rob_head_plus2]),
+        .commit2_tag(rob_head_plus2),
+        .commit3_valid(!flush_busy && commit3_retire && rob_dst_valid[rob_head_plus3]),
+        .commit3_rd(rob_rd[rob_head_plus3]),
+        .commit3_tag(rob_head_plus3),
+        .dispatch0_valid(dispatch0_valid),
+        .dispatch0_control(slot0_is_branch || slot0_is_jalr),
+        .dispatch0_dst_valid(slot0_dst_valid),
+        .dispatch0_rd(slot0_rd),
+        .dispatch0_tag(dispatch_tag0),
+        .dispatch1_valid(dispatch1_valid),
+        .dispatch1_control(slot1_is_branch || slot1_is_jalr),
+        .dispatch1_dst_valid(slot1_dst_valid),
+        .dispatch1_rd(slot1_rd),
+        .dispatch1_tag(dispatch_tag1),
+        .flush_valid(rat_flush_valid_r),
+        .flush_tag(rat_flush_tag_r),
+        .rob_head(rob_head_r),
+        .flush_distance(rat_flush_distance_r)
+    );
+
+
+    always @(*) begin
+        flush_iq_keep_count_r = 6'd0;
+        for (q = 0; q < IQ_SIZE; q = q + 1) begin
+            if (iq_valid[q] && !((issue0 && (q == issue0_idx)) || (issue1 && (q == issue1_idx))) &&
+                (rob_distance(iq_rob_tag[q]) <= core_flush_distance_r)) begin
+                flush_iq_keep_count_r = flush_iq_keep_count_r + 6'd1;
+            end
+        end
+    end
+    wire [31:0] dispatch_next_pc = dispatch1_fast_control ? slot1_fast_next_pc :
                                   (dispatch1_pred_branch ? slot1_branch_pred_next_pc :
-                                  (dispatch1_valid ? (slot1_control ? pc_r : (pc_r + 32'd8)) :
+                                  (dispatch1_valid ? (slot1_fetch_control ? slot1_pc : fe_pc_plus8_r) :
                                   (dispatch0_fast_control ? slot0_fast_next_pc :
                                   (dispatch0_pred_branch ? slot0_branch_pred_next_pc :
-                                  (dispatch0_valid ? (slot0_control ? pc_r : (pc_r + 32'd4)) : pc_r)))));
-    wire [31:0] fetch_next_pc = ctrl_exec_valid ? ctrl_exec_next_pc : pc_after_dispatch;
+                                  (dispatch0_valid ? (slot0_fetch_control ? slot0_pc : fe_pc_plus4_r) : slot0_pc)))));
+    wire dispatch_advances = !flush_busy && dispatch0_valid;
+    wire frontend_prefetch_match = (pc_r[16:2] == dispatch_next_pc[16:2]);
+    wire iq_count_has_one_space = (iq_count_r < IQ_SIZE);
+    wire iq_count_has_two_space = (iq_count_r <= (IQ_SIZE - 2));
+    wire frontend_fetch0_valid = rst_n && fe_valid_r && !halted_r && !branch_wait_r && rob_has_one_space && iq_count_has_one_space && slot0_fetch_legal;
+    wire frontend_fetch1_valid = frontend_fetch0_valid && slot0_allows_slot1 && rob_has_two_space && iq_count_has_two_space && slot1_fetch_legal;
+    wire frontend_fetch0_fast_control = frontend_fetch0_valid && slot0_fast_control;
+    wire frontend_fetch1_fast_control = frontend_fetch1_valid && slot1_fast_control;
+    wire frontend_fetch0_pred_branch = frontend_fetch0_valid && fe_slot0_is_branch_r && !slot0_fast_control;
+    wire frontend_fetch1_pred_branch = frontend_fetch1_valid && fe_slot1_is_branch_r && !slot1_fast_control;
+    wire [31:0] frontend_fetch_next_pc = frontend_fetch1_fast_control ? slot1_fast_next_pc :
+                                  (frontend_fetch1_pred_branch ? slot1_branch_pred_next_pc :
+                                  (frontend_fetch1_valid ? (slot1_fetch_control ? slot1_pc : fe_pc_plus8_r) :
+                                  (frontend_fetch0_fast_control ? slot0_fast_next_pc :
+                                  (frontend_fetch0_pred_branch ? slot0_branch_pred_next_pc :
+                                  (frontend_fetch0_valid ? (slot0_fetch_control ? slot0_pc : fe_pc_plus4_r) : slot0_pc)))));
+    wire frontend_fetch_advances = !core_flush_valid_r && !redirect_pending_r && frontend_fetch0_valid;
+    wire frontend_fetch_prefetch_match = (pc_r[16:2] == frontend_fetch_next_pc[16:2]);
+    wire [31:0] frontend_sequential_pc = pc_r + 32'd8;
+    wire [31:0] frontend_fetch_pc = (!fe_valid_r && !branch_wait_r) ? frontend_sequential_pc :
+                                  (frontend_fetch_advances ? (frontend_fetch_prefetch_match ? frontend_sequential_pc : frontend_fetch_next_pc) : pc_r);
+    wire fe_capture_raw = rst_n && !halted_r && !flush_busy && !redirect_pending_r && !branch_wait_r &&
+                          (!fe_valid_r || (dispatch_advances && frontend_prefetch_match));
+    wire [31:0] fetch_next_pc = redirect_pending_r ? redirect_pc_r : frontend_fetch_pc;
 
     assign inst_bram_addr0 = (!rst_n) ? RESET_PC : fetch_next_pc;
     assign inst_bram_addr1 = (!rst_n) ? (RESET_PC + 32'd4) : (fetch_next_pc + 32'd4);
 
-    wire [31:0] exec0_result = (iq_is_jal[issue_idx0_r] || iq_is_jalr[issue_idx0_r]) ? (iq_pc[issue_idx0_r] + 32'd4) : exec0_alu_result;
-    wire [31:0] exec1_result = (iq_is_jal[issue_idx1_r] || iq_is_jalr[issue_idx1_r]) ? (iq_pc[issue_idx1_r] + 32'd4) : exec1_alu_result;
-    wire [31:0] load0_value = load_extend(data0_bram_rd_data, load0_funct3_r, load0_addr_lsb_r);
-    wire [31:0] load1_value = load_extend(data1_bram_rd_data, load1_funct3_r, load1_addr_lsb_r);
+    assign load0_value = load_extend(data0_bram_rd_data, load0_funct3_r, load0_addr_lsb_r);
+    assign load1_value = load_extend(data1_bram_rd_data, load1_funct3_r, load1_addr_lsb_r);
 
     wire terminal0 = slot0_terminal;
     wire slot0_redirect = ctrl_exec_valid;
     wire slot0_load_to_slot1_dep = 1'b0;
     wire same_mem_word = 1'b0;
     wire frontend_stall = rst_n && !halted_r && !dispatch0_valid && !branch_wait_r;
-    wire backend_stall = rst_n && !halted_r && branch_wait_r && !ctrl_exec_valid;
+    wire backend_stall = rst_n && !halted_r && branch_wait_r && !flush_busy;
     wire stall_debug = frontend_stall || backend_stall;
 
-    assign data0_bram_wr_en = exec0_store;
-    assign data1_bram_wr_en = exec1_store;
-    assign data0_bram_rd_en = exec0_load;
-    assign data1_bram_rd_en = exec1_load;
-    assign data0_bram_addr = exec0_store ? exec0_mem_addr : (exec0_load ? exec0_mem_addr : {bitwidth{1'b0}});
-    assign data1_bram_addr = exec1_store ? exec1_mem_addr : (exec1_load ? exec1_mem_addr : {bitwidth{1'b0}});
-    assign data0_bram_wr_data = exec0_store ? store_data(exec0_src2, iq_funct3[issue_idx0_r], exec0_mem_addr[1:0]) : {bitwidth{1'b0}};
-    assign data1_bram_wr_data = exec1_store ? store_data(exec1_src2, iq_funct3[issue_idx1_r], exec1_mem_addr[1:0]) : {bitwidth{1'b0}};
-    assign data0_bram_wr_byte_mask = exec0_store ? store_mask(iq_funct3[issue_idx0_r], exec0_mem_addr[1:0]) : 4'b0000;
-    assign data1_bram_wr_byte_mask = exec1_store ? store_mask(iq_funct3[issue_idx1_r], exec1_mem_addr[1:0]) : 4'b0000;
+    wire sb_drain0_fire;
+    wire sb_drain1_fire;
+    wire [31:0] sb_drain0_addr;
+    wire [31:0] sb_drain1_addr;
+    wire [31:0] sb_drain0_data;
+    wire [31:0] sb_drain1_data;
+    wire [3:0] sb_drain0_mask;
+    wire [3:0] sb_drain1_mask;
+    wire [6:0] sb_count_debug;
 
-    always @(posedge clk or negedge rst_n) begin
+    riscv_ooo_store_buffer #(
+        .SB_SIZE(SB_SIZE),
+        .SBW(SBW),
+        .QUERY_COUNT(IQ_SIZE)
+    ) u_store_buffer(
+        .clk(clk),
+        .rst_n(rst_n),
+        .update_en(1'b1),
+        .drain0_block(ex0_accept && exec0_load),
+        .drain1_block(ex1_accept && exec1_load),
+        .commit0_valid(!halted_r && !flush_busy && commit0_store),
+        .commit0_addr(rob_store_addr[rob_head_r]),
+        .commit0_data(rob_store_data[rob_head_r]),
+        .commit0_mask(rob_store_mask[rob_head_r]),
+        .commit1_valid(!halted_r && !flush_busy && commit1_store),
+        .commit1_addr(rob_store_addr[rob_head_plus1]),
+        .commit1_data(rob_store_data[rob_head_plus1]),
+        .commit1_mask(rob_store_mask[rob_head_plus1]),
+        .commit2_valid(!halted_r && !flush_busy && commit2_store),
+        .commit2_addr(rob_store_addr[rob_head_plus2]),
+        .commit2_data(rob_store_data[rob_head_plus2]),
+        .commit2_mask(rob_store_mask[rob_head_plus2]),
+        .commit3_valid(!halted_r && !flush_busy && commit3_store),
+        .commit3_addr(rob_store_addr[rob_head_plus3]),
+        .commit3_data(rob_store_data[rob_head_plus3]),
+        .commit3_mask(rob_store_mask[rob_head_plus3]),
+        .query_addr_bus(sb_query_addr_bus),
+        .query_block(sb_query_block),
+        .drain0_fire(sb_drain0_fire),
+        .drain1_fire(sb_drain1_fire),
+        .drain0_addr(sb_drain0_addr),
+        .drain1_addr(sb_drain1_addr),
+        .drain0_data(sb_drain0_data),
+        .drain1_data(sb_drain1_data),
+        .drain0_mask(sb_drain0_mask),
+        .drain1_mask(sb_drain1_mask),
+        .count(sb_count_debug)
+    );
+
+    assign data0_bram_wr_en = sb_drain0_fire;
+    assign data1_bram_wr_en = sb_drain1_fire;
+    assign data0_bram_rd_en = ex0_accept && exec0_load;
+    assign data1_bram_rd_en = ex1_accept && exec1_load;
+    assign data0_bram_addr = (ex0_accept && exec0_load) ? exec0_mem_addr : (sb_drain0_fire ? sb_drain0_addr : {bitwidth{1'b0}});
+    assign data1_bram_addr = (ex1_accept && exec1_load) ? exec1_mem_addr : (sb_drain1_fire ? sb_drain1_addr : {bitwidth{1'b0}});
+    assign data0_bram_wr_data = sb_drain0_fire ? sb_drain0_data : {bitwidth{1'b0}};
+    assign data1_bram_wr_data = sb_drain1_fire ? sb_drain1_data : {bitwidth{1'b0}};
+    assign data0_bram_wr_byte_mask = sb_drain0_fire ? sb_drain0_mask : 4'b0000;
+    assign data1_bram_wr_byte_mask = sb_drain1_fire ? sb_drain1_mask : 4'b0000;
+
+    always @(posedge clk) begin
         if (!rst_n) begin
             pc_r <= RESET_PC;
+            fe_valid_r <= 1'b0;
+            fe_pc_r <= RESET_PC;
+            fe_pc_plus4_r <= RESET_PC + 32'd4;
+            fe_pc_plus8_r <= RESET_PC + 32'd8;
+            fe_inst0_r <= 32'd0;
+            fe_inst1_r <= 32'd0;
+            fe_slot0_legal_r <= 1'b0;
+            fe_slot1_legal_r <= 1'b0;
+            fe_slot0_control_r <= 1'b0;
+            fe_slot1_control_r <= 1'b0;
+            fe_slot0_is_jal_r <= 1'b0;
+            fe_slot1_is_jal_r <= 1'b0;
+            fe_slot0_is_branch_r <= 1'b0;
+            fe_slot1_is_branch_r <= 1'b0;
+            fe_slot0_jal_target_r <= RESET_PC;
+            fe_slot1_jal_target_r <= RESET_PC;
+            fe_slot0_branch_pred_pc_r <= RESET_PC;
+            fe_slot1_branch_pred_pc_r <= RESET_PC;
             halted_r <= 1'b0;
             branch_wait_r <= 1'b0;
+            redirect_pending_r <= 1'b0;
+            redirect_pc_r <= RESET_PC;
+            rat_flush_valid_r <= 1'b0;
+            rat_flush_tag_r <= 5'd0;
+            rat_flush_distance_r <= 6'd0;
+            core_flush_valid_r <= 1'b0;
+            core_flush_tag_r <= 5'd0;
+            core_flush_distance_r <= 6'd0;
+            core_flush_keep_rob_count_r <= 6'd0;
+            core_flush_keep_iq_count_r <= 6'd0;
             rob_head_r <= 5'd0;
             rob_tail_r <= 5'd0;
             rob_count_r <= 6'd0;
@@ -716,11 +1229,53 @@ reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
             load1_funct3_r <= 3'd0;
             load0_addr_lsb_r <= 2'd0;
             load1_addr_lsb_r <= 2'd0;
+            ex0_valid_r <= 1'b0;
+            ex1_valid_r <= 1'b0;
+            ex0_rob_tag_r <= 5'd0;
+            ex1_rob_tag_r <= 5'd0;
+            ex0_pc_r <= 32'd0;
+            ex1_pc_r <= 32'd0;
+            ex0_inst_r <= 32'd0;
+            ex1_inst_r <= 32'd0;
+            ex0_imm_r <= 32'd0;
+            ex1_imm_r <= 32'd0;
+            ex0_alu_op_r <= ALU_NONE;
+            ex1_alu_op_r <= ALU_NONE;
+            ex0_funct3_r <= 3'd0;
+            ex1_funct3_r <= 3'd0;
+            ex0_src1_r <= 32'd0;
+            ex1_src1_r <= 32'd0;
+            ex0_src2_r <= 32'd0;
+            ex1_src2_r <= 32'd0;
+            ex0_dst_valid_r <= 1'b0;
+            ex1_dst_valid_r <= 1'b0;
+            ex0_is_load_r <= 1'b0;
+            ex1_is_load_r <= 1'b0;
+            ex0_is_store_r <= 1'b0;
+            ex1_is_store_r <= 1'b0;
+            ex0_is_branch_r <= 1'b0;
+            ex1_is_branch_r <= 1'b0;
+            ex0_is_jal_r <= 1'b0;
+            ex1_is_jal_r <= 1'b0;
+            ex0_is_jalr_r <= 1'b0;
+            ex1_is_jalr_r <= 1'b0;
+            ex0_is_lui_r <= 1'b0;
+            ex1_is_lui_r <= 1'b0;
+            ex0_is_auipc_r <= 1'b0;
+            ex1_is_auipc_r <= 1'b0;
+            ex0_predicted_r <= 1'b0;
+            ex1_predicted_r <= 1'b0;
+            ex0_pred_next_pc_r <= 32'd0;
+            ex1_pred_next_pc_r <= 32'd0;
+
+            issue_pipe0_valid_r <= 1'b0;
+            issue_pipe1_valid_r <= 1'b0;
+            issue_pipe_idx0_r <= 5'd0;
+            issue_pipe_idx1_r <= 5'd0;
+            issue_pipe0_ooo_r <= 1'b0;
+            issue_pipe1_ooo_r <= 1'b0;
             for (i = 0; i < 32; i = i + 1) begin
-                regs[i] <= 32'd0;
-                rat_valid[i] <= 1'b0;
-                rat_tag[i] <= 5'd0;
-            end
+                regs[i] <= 32'd0;            end
             for (i = 0; i < ROB_SIZE; i = i + 1) begin
                 rob_valid[i] <= 1'b0;
                 rob_done[i] <= 1'b0;
@@ -734,8 +1289,7 @@ reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
                 rob_store_addr[i] <= 32'd0;
                 rob_store_data[i] <= 32'd0;
                 rob_store_mask[i] <= 4'd0;
-                rob_terminal[i] <= 1'b0;
-            end
+                rob_terminal[i] <= 1'b0;            end
             for (i = 0; i < IQ_SIZE; i = i + 1) begin
                 iq_valid[i] <= 1'b0;
                 iq_issued[i] <= 1'b0;
@@ -765,9 +1319,9 @@ reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
             end
         end else if (!halted_r) begin
             cycle_count_r <= cycle_count_r + 32'd1;
-            instret_count_r <= instret_count_r + commit_width;
-            dispatch_count_r <= dispatch_count_r + dispatch_width;
-            ooo_issue_count_r <= ooo_issue_count_r + {31'b0, (issue0 && issue0_ooo_r)} + {31'b0, (issue1 && issue1_ooo_r)};
+            instret_count_r <= instret_count_r + (flush_busy ? 3'd0 : commit_width);
+            dispatch_count_r <= dispatch_count_r + (flush_busy ? 2'd0 : dispatch_width);
+            ooo_issue_count_r <= ooo_issue_count_r + {31'b0, (issue0 && issue_pipe0_ooo_r)} + {31'b0, (issue1 && issue_pipe1_ooo_r)};
 
             if (load0_valid_r) begin
                 rob_done[load0_tag_r] <= 1'b1;
@@ -779,141 +1333,253 @@ reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
             end
             load0_valid_r <= 1'b0;
             load1_valid_r <= 1'b0;
-
-            if (issue0) begin
-                iq_valid[issue_idx0_r] <= 1'b0;
-                iq_issued[issue_idx0_r] <= 1'b1;
+            if (ex0_accept) begin
                 if (exec0_load) begin
                     load0_valid_r <= 1'b1;
-                    load0_tag_r <= iq_rob_tag[issue_idx0_r];
-                    load0_funct3_r <= iq_funct3[issue_idx0_r];
+                    load0_tag_r <= ex0_rob_tag_r;
+                    load0_funct3_r <= ex0_funct3_r;
                     load0_addr_lsb_r <= exec0_mem_addr[1:0];
                 end else begin
-                    rob_done[iq_rob_tag[issue_idx0_r]] <= 1'b1;
+                    rob_done[ex0_rob_tag_r] <= 1'b1;
                     if (exec0_store) begin
-                        rob_store_addr[iq_rob_tag[issue_idx0_r]] <= exec0_mem_addr;
-                        rob_store_addr_valid[iq_rob_tag[issue_idx0_r]] <= 1'b1;
-                        rob_store_data[iq_rob_tag[issue_idx0_r]] <= store_data(exec0_src2, iq_funct3[issue_idx0_r], exec0_mem_addr[1:0]);
-                        rob_store_mask[iq_rob_tag[issue_idx0_r]] <= store_mask(iq_funct3[issue_idx0_r], exec0_mem_addr[1:0]);
-                    end else begin
-                        rob_value[iq_rob_tag[issue_idx0_r]] <= exec0_result;
+                        rob_store_addr[ex0_rob_tag_r] <= exec0_mem_addr;
+                        rob_store_addr_valid[ex0_rob_tag_r] <= 1'b1;
+                        rob_store_data[ex0_rob_tag_r] <= store_data(exec0_src2, ex0_funct3_r, exec0_mem_addr[1:0]);
+                        rob_store_mask[ex0_rob_tag_r] <= store_mask(ex0_funct3_r, exec0_mem_addr[1:0]);
+                    end else if (ex0_dst_valid_r) begin
+                        rob_value[ex0_rob_tag_r] <= exec0_result;
                     end
                 end
+            end
+
+            if (ex1_accept) begin
+                if (exec1_load) begin
+                    load1_valid_r <= 1'b1;
+                    load1_tag_r <= ex1_rob_tag_r;
+                    load1_funct3_r <= ex1_funct3_r;
+                    load1_addr_lsb_r <= exec1_mem_addr[1:0];
+                end else begin
+                    rob_done[ex1_rob_tag_r] <= 1'b1;
+                    if (exec1_store) begin
+                        rob_store_addr[ex1_rob_tag_r] <= exec1_mem_addr;
+                        rob_store_addr_valid[ex1_rob_tag_r] <= 1'b1;
+                        rob_store_data[ex1_rob_tag_r] <= store_data(exec1_src2, ex1_funct3_r, exec1_mem_addr[1:0]);
+                        rob_store_mask[ex1_rob_tag_r] <= store_mask(ex1_funct3_r, exec1_mem_addr[1:0]);
+                    end else if (ex1_dst_valid_r) begin
+                        rob_value[ex1_rob_tag_r] <= exec1_result;
+                    end
+                end
+            end
+
+            if (issue_select_can_accept) begin
+                issue_pipe0_valid_r <= issue0_sel_r;
+                issue_pipe1_valid_r <= issue1_sel_r;
+                issue_pipe_idx0_r <= issue_idx0_r;
+                issue_pipe_idx1_r <= issue_idx1_r;
+                issue_pipe0_ooo_r <= issue0_ooo_r;
+                issue_pipe1_ooo_r <= issue1_ooo_r;
+            end else begin
+                issue_pipe0_valid_r <= 1'b0;
+                issue_pipe1_valid_r <= 1'b0;
+                issue_pipe_idx0_r <= 5'd0;
+                issue_pipe_idx1_r <= 5'd0;
+                issue_pipe0_ooo_r <= 1'b0;
+                issue_pipe1_ooo_r <= 1'b0;
+            end
+
+            if (issue0) begin
+                iq_valid[issue0_idx] <= 1'b0;
+                iq_issued[issue0_idx] <= 1'b1;
+                ex0_valid_r <= 1'b1;
+                ex0_rob_tag_r <= iq_rob_tag[issue0_idx];
+                ex0_pc_r <= iq_pc[issue0_idx];
+                ex0_inst_r <= iq_inst[issue0_idx];
+                ex0_imm_r <= iq_imm[issue0_idx];
+                ex0_alu_op_r <= iq_alu_op[issue0_idx];
+                ex0_funct3_r <= iq_funct3[issue0_idx];
+                ex0_src1_r <= issue0_src1;
+                ex0_src2_r <= issue0_src2;
+                ex0_dst_valid_r <= iq_dst_valid[issue0_idx];
+                ex0_is_load_r <= iq_is_load[issue0_idx];
+                ex0_is_store_r <= iq_is_store[issue0_idx];
+                ex0_is_branch_r <= iq_is_branch[issue0_idx];
+                ex0_is_jal_r <= iq_is_jal[issue0_idx];
+                ex0_is_jalr_r <= iq_is_jalr[issue0_idx];
+                ex0_is_lui_r <= iq_is_lui[issue0_idx];
+                ex0_is_auipc_r <= iq_is_auipc[issue0_idx];
+                ex0_predicted_r <= iq_predicted[issue0_idx];
+                ex0_pred_next_pc_r <= iq_pred_next_pc[issue0_idx];
+            end else begin
+                ex0_valid_r <= 1'b0;
             end
 
             if (issue1) begin
-                iq_valid[issue_idx1_r] <= 1'b0;
-                iq_issued[issue_idx1_r] <= 1'b1;
-                if (exec1_load) begin
-                    load1_valid_r <= 1'b1;
-                    load1_tag_r <= iq_rob_tag[issue_idx1_r];
-                    load1_funct3_r <= iq_funct3[issue_idx1_r];
-                    load1_addr_lsb_r <= exec1_mem_addr[1:0];
-                end else begin
-                    rob_done[iq_rob_tag[issue_idx1_r]] <= 1'b1;
-                    if (exec1_store) begin
-                        rob_store_addr[iq_rob_tag[issue_idx1_r]] <= exec1_mem_addr;
-                        rob_store_addr_valid[iq_rob_tag[issue_idx1_r]] <= 1'b1;
-                        rob_store_data[iq_rob_tag[issue_idx1_r]] <= store_data(exec1_src2, iq_funct3[issue_idx1_r], exec1_mem_addr[1:0]);
-                        rob_store_mask[iq_rob_tag[issue_idx1_r]] <= store_mask(iq_funct3[issue_idx1_r], exec1_mem_addr[1:0]);
-                    end else begin
-                        rob_value[iq_rob_tag[issue_idx1_r]] <= exec1_result;
-                    end
-                end
+                iq_valid[issue1_idx] <= 1'b0;
+                iq_issued[issue1_idx] <= 1'b1;
+                ex1_valid_r <= 1'b1;
+                ex1_rob_tag_r <= iq_rob_tag[issue1_idx];
+                ex1_pc_r <= iq_pc[issue1_idx];
+                ex1_inst_r <= iq_inst[issue1_idx];
+                ex1_imm_r <= iq_imm[issue1_idx];
+                ex1_alu_op_r <= iq_alu_op[issue1_idx];
+                ex1_funct3_r <= iq_funct3[issue1_idx];
+                ex1_src1_r <= issue1_src1;
+                ex1_src2_r <= issue1_src2;
+                ex1_dst_valid_r <= iq_dst_valid[issue1_idx];
+                ex1_is_load_r <= iq_is_load[issue1_idx];
+                ex1_is_store_r <= iq_is_store[issue1_idx];
+                ex1_is_branch_r <= iq_is_branch[issue1_idx];
+                ex1_is_jal_r <= iq_is_jal[issue1_idx];
+                ex1_is_jalr_r <= iq_is_jalr[issue1_idx];
+                ex1_is_lui_r <= iq_is_lui[issue1_idx];
+                ex1_is_auipc_r <= iq_is_auipc[issue1_idx];
+                ex1_predicted_r <= iq_predicted[issue1_idx];
+                ex1_pred_next_pc_r <= iq_pred_next_pc[issue1_idx];
+            end else begin
+                ex1_valid_r <= 1'b0;
             end
-
             pc_r <= fetch_next_pc;
-            if (ctrl_exec_valid || dispatch0_fast_control || dispatch1_fast_control) begin
-                branch_wait_r <= 1'b0;
-            end else if (dispatch1_valid && slot1_control && !dispatch1_fast_control && !dispatch1_pred_branch) begin
+            if (flush_busy || redirect_pending_r) begin
+                fe_valid_r <= 1'b0;
+            end else if (fe_capture_raw) begin
+                fe_valid_r <= 1'b1;
+                fe_pc_r <= pc_r;
+                fe_pc_plus4_r <= pc_r + 32'd4;
+                fe_pc_plus8_r <= pc_r + 32'd8;
+                fe_inst0_r <= inst0;
+                fe_inst1_r <= inst1;
+                fe_slot0_legal_r <= fe_slot0_legal_pre;
+                fe_slot1_legal_r <= fe_slot1_legal_pre;
+                fe_slot0_control_r <= fe_slot0_control_pre;
+                fe_slot1_control_r <= fe_slot1_control_pre;
+                fe_slot0_is_jal_r <= fe_slot0_is_jal_pre;
+                fe_slot1_is_jal_r <= fe_slot1_is_jal_pre;
+                fe_slot0_is_branch_r <= fe_slot0_is_branch_pre;
+                fe_slot1_is_branch_r <= fe_slot1_is_branch_pre;
+                fe_slot0_jal_target_r <= fe_slot0_jal_target_pre;
+                fe_slot1_jal_target_r <= fe_slot1_jal_target_pre;
+                fe_slot0_branch_pred_pc_r <= fe_slot0_branch_pred_pc_pre;
+                fe_slot1_branch_pred_pc_r <= fe_slot1_branch_pred_pc_pre;
+            end else if (dispatch_advances) begin
+                fe_valid_r <= 1'b0;
+            end
+            if (ctrl_exec_valid) begin
+                redirect_pending_r <= 1'b1;
+                redirect_pc_r <= ctrl_exec_next_pc;
+                rat_flush_valid_r <= 1'b1;
+                rat_flush_tag_r <= flush_tag;
+                rat_flush_distance_r <= flush_distance;
+                core_flush_valid_r <= 1'b1;
+                core_flush_tag_r <= flush_tag;
+                core_flush_distance_r <= flush_distance;
+                core_flush_keep_rob_count_r <= flush_keep_rob_count;
+                core_flush_keep_iq_count_r <= 6'd0;
+            end else begin
+                rat_flush_valid_r <= 1'b0;
+                if (core_flush_valid_r) begin
+                    core_flush_valid_r <= 1'b0;
+                end
+                if (redirect_pending_r) begin
+                    redirect_pending_r <= 1'b0;
+                end
+            end
+            if (ctrl_exec_valid) begin
                 branch_wait_r <= 1'b1;
-            end else if (dispatch0_valid && slot0_control && !dispatch0_fast_control && !dispatch0_pred_branch) begin
+            end else if (redirect_pending_r || dispatch0_fast_control || dispatch1_fast_control) begin
+                branch_wait_r <= 1'b0;
+            end else if (dispatch1_valid && slot1_fetch_control && !dispatch1_fast_control && !dispatch1_pred_branch) begin
+                branch_wait_r <= 1'b1;
+            end else if (dispatch0_valid && slot0_fetch_control && !dispatch0_fast_control && !dispatch0_pred_branch) begin
                 branch_wait_r <= 1'b1;
             end
 
-            if (commit0_retire) begin
+            if (!flush_busy && commit0_retire) begin
                 if (rob_dst_valid[rob_head_r] && (rob_rd[rob_head_r] != 5'd0)) begin
-                    regs[rob_rd[rob_head_r]] <= rob_value[rob_head_r];
-                    if (rat_valid[rob_rd[rob_head_r]] && (rat_tag[rob_rd[rob_head_r]] == rob_head_r)) rat_valid[rob_rd[rob_head_r]] <= 1'b0;
-                end
+                    regs[rob_rd[rob_head_r]] <= rob_value[rob_head_r];                end
                 rob_valid[rob_head_r] <= 1'b0;
             end
-            if (commit1_retire) begin
+            if (!flush_busy && commit1_retire) begin
                 if (rob_dst_valid[rob_head_plus1] && (rob_rd[rob_head_plus1] != 5'd0)) begin
-                    regs[rob_rd[rob_head_plus1]] <= rob_value[rob_head_plus1];
-                    if (rat_valid[rob_rd[rob_head_plus1]] && (rat_tag[rob_rd[rob_head_plus1]] == rob_head_plus1)) rat_valid[rob_rd[rob_head_plus1]] <= 1'b0;
-                end
+                    regs[rob_rd[rob_head_plus1]] <= rob_value[rob_head_plus1];                end
                 rob_valid[rob_head_plus1] <= 1'b0;
             end
-            if (commit2_retire) begin
+            if (!flush_busy && commit2_retire) begin
                 if (rob_dst_valid[rob_head_plus2] && (rob_rd[rob_head_plus2] != 5'd0)) begin
-                    regs[rob_rd[rob_head_plus2]] <= rob_value[rob_head_plus2];
-                    if (rat_valid[rob_rd[rob_head_plus2]] && (rat_tag[rob_rd[rob_head_plus2]] == rob_head_plus2)) rat_valid[rob_rd[rob_head_plus2]] <= 1'b0;
-                end
+                    regs[rob_rd[rob_head_plus2]] <= rob_value[rob_head_plus2];                end
                 rob_valid[rob_head_plus2] <= 1'b0;
             end
-            if (commit3_retire) begin
+            if (!flush_busy && commit3_retire) begin
                 if (rob_dst_valid[rob_head_plus3] && (rob_rd[rob_head_plus3] != 5'd0)) begin
-                    regs[rob_rd[rob_head_plus3]] <= rob_value[rob_head_plus3];
-                    if (rat_valid[rob_rd[rob_head_plus3]] && (rat_tag[rob_rd[rob_head_plus3]] == rob_head_plus3)) rat_valid[rob_rd[rob_head_plus3]] <= 1'b0;
-                end
+                    regs[rob_rd[rob_head_plus3]] <= rob_value[rob_head_plus3];                end
                 rob_valid[rob_head_plus3] <= 1'b0;
             end
             regs[0] <= 32'd0;
 
-            if (commit3_retire) rob_head_r <= rob_head_r + 5'd4;
-            else if (commit2_retire) rob_head_r <= rob_head_r + 5'd3;
-            else if (commit1_retire) rob_head_r <= rob_head_r + 5'd2;
-            else if (commit0_retire) rob_head_r <= rob_head_r + 5'd1;
+            if (!flush_busy && commit3_retire) rob_head_r <= rob_head_r + 5'd4;
+            else if (!flush_busy && commit2_retire) rob_head_r <= rob_head_r + 5'd3;
+            else if (!flush_busy && commit1_retire) rob_head_r <= rob_head_r + 5'd2;
+            else if (!flush_busy && commit0_retire) rob_head_r <= rob_head_r + 5'd1;
             rob_count_r <= rob_count_r + {4'd0, dispatch_width} - {3'd0, commit_width};
             iq_count_r <= iq_count_r + {4'd0, iq_dispatch_width} - ({5'd0, issue0} + {5'd0, issue1});
 
-            if (dispatch0_valid) begin
-                fill_rob(dispatch_tag0, slot0_pc, inst0, slot0_terminal);
+            if (!flush_busy && dispatch0_valid) begin
+                fill_rob(dispatch_tag0, slot0_pc, slot0_inst, slot0_terminal);
                                 if (dispatch0_fast_control) begin
                     rob_done[dispatch_tag0] <= 1'b1;
                     rob_value[dispatch_tag0] <= slot0_fast_result;
                 end else begin
-                    fill_iq(free_iq0_r, dispatch_tag0, slot0_pc, inst0, s0_s1_tv, s0_s1_tag, s0_s1_val, s0_s2_tv, s0_s2_tag, s0_s2_val, slot0_terminal);
+                    fill_iq(free_iq0_r, dispatch_tag0, slot0_pc, slot0_inst, s0_s1_tv, s0_s1_tag, s0_s1_val, s0_s2_tv, s0_s2_tag, s0_s2_val, slot0_terminal);
                     if (dispatch0_pred_branch) begin
                         iq_predicted[free_iq0_r] <= 1'b1;
                         iq_pred_next_pc[free_iq0_r] <= slot0_branch_pred_next_pc;
                     end
                 end
-                if ((inst0[6:0] == OPC_STORE) && !s0_s1_tv) begin
-                    rob_store_addr[dispatch_tag0] <= s0_s1_val + dec_imm(inst0);
+            if (slot0_is_store && !s0_s1_tv) begin
                     rob_store_addr_valid[dispatch_tag0] <= 1'b1;
                 end
-                if (dst_valid(inst0)) begin
-                    rat_valid[slot0_rd] <= 1'b1;
-                    rat_tag[slot0_rd] <= dispatch_tag0;
-                end
             end
-            if (dispatch1_valid) begin
-                fill_rob(dispatch_tag1, slot1_pc, inst1, slot1_terminal);
+            if (!flush_busy && dispatch1_valid) begin
+                fill_rob(dispatch_tag1, slot1_pc, slot1_inst, slot1_terminal);
                                 if (dispatch1_fast_control) begin
                     rob_done[dispatch_tag1] <= 1'b1;
                     rob_value[dispatch_tag1] <= slot1_fast_result;
                 end else begin
-                    fill_iq(free_iq1_r, dispatch_tag1, slot1_pc, inst1, s1_s1_tv, s1_s1_tag, s1_s1_val, s1_s2_tv, s1_s2_tag, s1_s2_val, slot1_terminal);
+                    fill_iq(free_iq1_r, dispatch_tag1, slot1_pc, slot1_inst, s1_s1_tv, s1_s1_tag, s1_s1_val, s1_s2_tv, s1_s2_tag, s1_s2_val, slot1_terminal);
                     if (dispatch1_pred_branch) begin
                         iq_predicted[free_iq1_r] <= 1'b1;
                         iq_pred_next_pc[free_iq1_r] <= slot1_branch_pred_next_pc;
                     end
                 end
-                if ((inst1[6:0] == OPC_STORE) && !s1_s1_tv) begin
-                    rob_store_addr[dispatch_tag1] <= s1_s1_val + dec_imm(inst1);
+            if (slot1_is_store && !s1_s1_tv) begin
                     rob_store_addr_valid[dispatch_tag1] <= 1'b1;
-                end
-                if (dst_valid(inst1)) begin
-                    rat_valid[slot1_rd] <= 1'b1;
-                    rat_tag[slot1_rd] <= dispatch_tag1;
                 end
             end
             if (dispatch1_valid) rob_tail_r <= rob_tail_r + 5'd2;
             else if (dispatch0_valid) rob_tail_r <= rob_tail_r + 5'd1;
 
-            if (commit0_terminal || commit1_terminal || commit2_terminal || commit3_terminal) begin
+            if (core_flush_valid_r) begin
+                for (r = 0; r < ROB_SIZE; r = r + 1) begin
+                    if (rob_valid[r] && (rob_distance(r) > core_flush_distance_r)) begin
+                        rob_valid[r] <= 1'b0;
+                        rob_done[r] <= 1'b0;                    end
+                end
+                for (r = 0; r < IQ_SIZE; r = r + 1) begin
+                    if (iq_valid[r] && (rob_distance(iq_rob_tag[r]) > core_flush_distance_r)) begin
+                        iq_valid[r] <= 1'b0;
+                        iq_issued[r] <= 1'b0;
+                    end
+                end
+                rob_tail_r <= core_flush_tag_r + 5'd1;
+                rob_count_r <= core_flush_keep_rob_count_r;
+                core_flush_keep_iq_count_r <= flush_iq_keep_count_r;
+                iq_count_r <= flush_iq_keep_count_r;
+                branch_wait_r <= 1'b0;
+`ifndef SYNTHESIS
+                $display("BR_FLUSH cycle=%0d tag=%0d next_pc=%h keep_rob=%0d keep_iq=%0d", cycle_count_r, core_flush_tag_r, redirect_pc_r, core_flush_keep_rob_count_r, flush_iq_keep_count_r);
+`endif
+            end
+
+            if (!flush_busy && (commit0_terminal || commit1_terminal || commit2_terminal || commit3_terminal)) begin
                 halted_r <= 1'b1;
 `ifndef SYNTHESIS
                 $display("TEST7_DONE cycles=%0d retired=%0d ipc_x100=%0d mips_at_100mhz_x100=%0d pc=%h ooo_issues=%0d", cycle_count_r + 32'd1, instret_count_r + commit_width, ((instret_count_r + commit_width) * 100) / (cycle_count_r + 32'd1), ((instret_count_r + commit_width) * 10000) / (cycle_count_r + 32'd1), pc_r, ooo_issue_count_r);
@@ -923,6 +1589,51 @@ reg s0_s1_tv, s0_s2_tv, s1_s1_tv, s1_s2_tv;
         end
     end
 endmodule
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

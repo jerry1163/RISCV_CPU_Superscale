@@ -1,0 +1,10 @@
+open_project RISCV_FPGA_TrueDualPort_Example/RISCV_FPGA.xpr
+reset_run synth_1
+reset_run impl_1
+launch_runs impl_1 -to_step route_design -jobs 4
+wait_on_run impl_1
+open_run impl_1
+report_timing_summary -delay_type max -max_paths 20 -file RISCV_FPGA_TrueDualPort_Example/current_timing_summary_stage2.rpt -rpx RISCV_FPGA_TrueDualPort_Example/current_timing_summary_stage2.rpx
+report_timing -delay_type max -max_paths 30 -sort_by slack -file RISCV_FPGA_TrueDualPort_Example/current_timing_paths_stage2.rpt
+report_utilization -file RISCV_FPGA_TrueDualPort_Example/current_utilization_stage2.rpt
+exit
