@@ -39,6 +39,8 @@ module riscv_mcu_tdpram_top#(
     wire [bitwidth-1:0] data1_bram_addr;
     wire [bitwidth-1:0] data0_bram_wr_data;
     wire [bitwidth-1:0] data1_bram_wr_data;
+    wire [bitwidth-1:0] data0_bram_wr_addr;
+    wire [bitwidth-1:0] data1_bram_wr_addr;
     wire [3:0] data0_bram_wr_byte_mask;
     wire [3:0] data1_bram_wr_byte_mask;
     wire [3:0] data0_bram_wr_byte_mask_mux;
@@ -67,6 +69,8 @@ module riscv_mcu_tdpram_top#(
       .data1_bram_addr(data1_bram_addr),
       .data0_bram_wr_data(data0_bram_wr_data),
       .data1_bram_wr_data(data1_bram_wr_data),
+      .data0_bram_wr_addr(data0_bram_wr_addr),
+      .data1_bram_wr_addr(data1_bram_wr_addr),
       .data0_bram_wr_byte_mask(data0_bram_wr_byte_mask),
       .data1_bram_wr_byte_mask(data1_bram_wr_byte_mask),
       .data0_bram_wr_en(data0_bram_wr_en),
@@ -90,8 +94,8 @@ module riscv_mcu_tdpram_top#(
       .doutb(inst1_bram_rd_data)
     );
 
-    assign data0_bram_wr_byte_mask_mux = (data0_bram_addr < data_bram_addr_hi) ? data0_bram_wr_byte_mask : 4'b0000;
-    assign data1_bram_wr_byte_mask_mux = (data1_bram_addr < data_bram_addr_hi) ? data1_bram_wr_byte_mask : 4'b0000;
+    assign data0_bram_wr_byte_mask_mux = (data0_bram_wr_en && (data0_bram_wr_addr < data_bram_addr_hi)) ? data0_bram_wr_byte_mask : 4'b0000;
+    assign data1_bram_wr_byte_mask_mux = (data1_bram_wr_en && (data1_bram_wr_addr < data_bram_addr_hi)) ? data1_bram_wr_byte_mask : 4'b0000;
 
     tdp_bram data_bram_inst (
       .clka(clk_cpu),
@@ -123,13 +127,13 @@ module riscv_mcu_tdpram_top#(
     end
 
     always @(posedge clk_cpu) begin
-      if (data0_bram_wr_en && (data0_bram_addr == 32'h80000000)) pout <= data0_bram_wr_data;
-      else if (data1_bram_wr_en && (data1_bram_addr == 32'h80000000)) pout <= data1_bram_wr_data;
+      if (data0_bram_wr_en && (data0_bram_wr_addr == 32'h80000000)) pout <= data0_bram_wr_data;
+      else if (data1_bram_wr_en && (data1_bram_wr_addr == 32'h80000000)) pout <= data1_bram_wr_data;
     end
 
     always @(posedge clk_cpu) begin
-      if (data0_bram_wr_en && (data0_bram_addr == 32'h80000001)) pa_t <= data0_bram_wr_data;
-      else if (data1_bram_wr_en && (data1_bram_addr == 32'h80000001)) pa_t <= data1_bram_wr_data;
+      if (data0_bram_wr_en && (data0_bram_wr_addr == 32'h80000001)) pa_t <= data0_bram_wr_data;
+      else if (data1_bram_wr_en && (data1_bram_wr_addr == 32'h80000001)) pa_t <= data1_bram_wr_data;
     end
 
     genvar i;

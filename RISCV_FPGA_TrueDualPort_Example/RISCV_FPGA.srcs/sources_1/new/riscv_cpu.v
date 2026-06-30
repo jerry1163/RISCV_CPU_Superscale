@@ -18,6 +18,8 @@ module riscv_cpu #(
     output [bitwidth-1:0] data1_bram_addr,
     output [bitwidth-1:0] data0_bram_wr_data,
     output [bitwidth-1:0] data1_bram_wr_data,
+    output [bitwidth-1:0] data0_bram_wr_addr,
+    output [bitwidth-1:0] data1_bram_wr_addr,
     output [3:0] data0_bram_wr_byte_mask,
     output [3:0] data1_bram_wr_byte_mask,
     output data0_bram_wr_en,
@@ -61,13 +63,13 @@ module riscv_cpu #(
 
     reg [bitwidth-1:0] pc_r;
     reg halted_r;
-    reg branch_wait_r;
-    reg redirect_pending_r;
+    (* max_fanout = 16 *) reg branch_wait_r;
+    (* max_fanout = 16 *) reg redirect_pending_r;
     reg [bitwidth-1:0] redirect_pc_r;
     reg rat_flush_valid_r;
     reg [TAGW-1:0] rat_flush_tag_r;
     reg [5:0] rat_flush_distance_r;
-    reg core_flush_valid_r;
+    (* max_fanout = 16 *) reg core_flush_valid_r;
     reg [TAGW-1:0] core_flush_tag_r;
     reg [5:0] core_flush_distance_r;
     reg [5:0] core_flush_keep_rob_count_r;
@@ -101,8 +103,8 @@ module riscv_cpu #(
     reg [TAGW-1:0] rob_head_r;
     reg [TAGW-1:0] rob_tail_r;
     reg [5:0] rob_count_r;
-    reg rob_valid [0:ROB_SIZE-1];
-    reg rob_done [0:ROB_SIZE-1];
+    (* max_fanout = 16 *) reg rob_valid [0:ROB_SIZE-1];
+    (* max_fanout = 16 *) reg rob_done [0:ROB_SIZE-1];
     reg rob_dst_valid [0:ROB_SIZE-1];
     reg [4:0] rob_rd [0:ROB_SIZE-1];
     reg [31:0] rob_value [0:ROB_SIZE-1];
@@ -116,20 +118,23 @@ module riscv_cpu #(
     reg rob_terminal [0:ROB_SIZE-1];
 
     reg [5:0] iq_count_r;
-    reg iq_valid [0:IQ_SIZE-1];
-    reg iq_issued [0:IQ_SIZE-1];
+    (* max_fanout = 16 *) reg iq_valid [0:IQ_SIZE-1];
+    (* max_fanout = 16 *) reg iq_issued [0:IQ_SIZE-1];
     reg [TAGW-1:0] iq_rob_tag [0:IQ_SIZE-1];
     reg [31:0] iq_pc [0:IQ_SIZE-1];
     reg [31:0] iq_inst [0:IQ_SIZE-1];
     reg [31:0] iq_imm [0:IQ_SIZE-1];
     reg [4:0] iq_alu_op [0:IQ_SIZE-1];
     reg [2:0] iq_funct3 [0:IQ_SIZE-1];
-    reg iq_src1_tag_valid [0:IQ_SIZE-1];
+    (* max_fanout = 16 *) reg iq_src1_tag_valid [0:IQ_SIZE-1];
     reg [TAGW-1:0] iq_src1_tag [0:IQ_SIZE-1];
     reg [31:0] iq_src1_value [0:IQ_SIZE-1];
-    reg iq_src2_tag_valid [0:IQ_SIZE-1];
+    (* max_fanout = 16 *) reg iq_src1_ready [0:IQ_SIZE-1];
+    (* max_fanout = 16 *) reg iq_src2_tag_valid [0:IQ_SIZE-1];
     reg [TAGW-1:0] iq_src2_tag [0:IQ_SIZE-1];
     reg [31:0] iq_src2_value [0:IQ_SIZE-1];
+    (* max_fanout = 16 *) reg iq_src2_ready [0:IQ_SIZE-1];
+    (* max_fanout = 16 *) reg iq_mem_ready [0:IQ_SIZE-1];
     reg iq_dst_valid [0:IQ_SIZE-1];
     reg iq_is_load [0:IQ_SIZE-1];
     reg iq_is_store [0:IQ_SIZE-1];
@@ -150,6 +155,17 @@ module riscv_cpu #(
     reg [2:0] load1_funct3_r;
     reg [1:0] load0_addr_lsb_r;
     reg [1:0] load1_addr_lsb_r;
+
+
+    reg sb_wr0_valid_r;
+    reg sb_wr1_valid_r;
+    reg [31:0] sb_wr0_addr_r;
+    reg [31:0] sb_wr1_addr_r;
+    reg [31:0] sb_wr0_data_r;
+    reg [31:0] sb_wr1_data_r;
+    reg [3:0] sb_wr0_mask_r;
+    reg [3:0] sb_wr1_mask_r;
+
 
     reg ex0_valid_r;
     reg ex1_valid_r;
@@ -190,6 +206,22 @@ module riscv_cpu #(
     reg [31:0] ex0_pred_next_pc_r;
     reg [31:0] ex1_pred_next_pc_r;
 
+    reg wb0_valid_r;
+    reg wb1_valid_r;
+    reg [TAGW-1:0] wb0_rob_tag_r;
+    reg [TAGW-1:0] wb1_rob_tag_r;
+    reg wb0_dst_valid_r;
+    reg wb1_dst_valid_r;
+    reg wb0_is_store_r;
+    reg wb1_is_store_r;
+    reg [31:0] wb0_value_r;
+    reg [31:0] wb1_value_r;
+    reg [31:0] wb0_store_addr_r;
+    reg [31:0] wb1_store_addr_r;
+    reg [31:0] wb0_store_data_r;
+    reg [31:0] wb1_store_data_r;
+    reg [3:0] wb0_store_mask_r;
+    reg [3:0] wb1_store_mask_r;
 
     wire [31:0] load0_value;
     wire [31:0] load1_value;
@@ -478,12 +510,15 @@ module riscv_cpu #(
             iq_src1_tag_valid[idx] <= s1_tv;
             iq_src1_tag[idx] <= s1_tag;
             iq_src1_value[idx] <= s1_val;
+            iq_src1_ready[idx] <= !s1_tv;
             iq_src2_tag_valid[idx] <= s2_tv;
             iq_src2_tag[idx] <= s2_tag;
             iq_src2_value[idx] <= s2_val;
+            iq_src2_ready[idx] <= !s2_tv;
             iq_dst_valid[idx] <= dst_valid(ins);
             iq_is_load[idx] <= (ins[6:0] == OPC_LOAD);
             iq_is_store[idx] <= (ins[6:0] == OPC_STORE);
+            iq_mem_ready[idx] <= (ins[6:0] != OPC_LOAD) || !older_store_blocks_load(tag);
             iq_is_branch[idx] <= (ins[6:0] == OPC_BRANCH);
             iq_is_jal[idx] <= (ins[6:0] == OPC_JAL);
             iq_is_jalr[idx] <= (ins[6:0] == OPC_JALR);
@@ -816,6 +851,10 @@ module riscv_cpu #(
 
     wire [IQ_SIZE*30-1:0] sb_query_addr_bus = {IQ_SIZE*30{1'b0}};
     wire [IQ_SIZE-1:0] sb_query_block;
+    wire ex0_issue_ready_valid = ex0_valid_r && ex0_dst_valid_r && !ex0_is_load_r && !ex0_is_store_r;
+    wire ex1_issue_ready_valid = ex1_valid_r && ex1_dst_valid_r && !ex1_is_load_r && !ex1_is_store_r;
+    wire wb0_issue_ready_valid = wb0_valid_r && wb0_dst_valid_r && !wb0_is_store_r;
+    wire wb1_issue_ready_valid = wb1_valid_r && wb1_dst_valid_r && !wb1_is_store_r;
     reg issue0_sel_r;
     reg issue1_sel_r;
     reg [TAGW-1:0] issue_idx0_r;
@@ -841,21 +880,21 @@ module riscv_cpu #(
         scan_src1_ready_r = 1'b0;
         scan_src2_ready_r = 1'b0;
         for (s = 0; s < IQ_SIZE; s = s + 1) begin
-            scan_src1_ready_r = !iq_src1_tag_valid[s] || rob_done[iq_src1_tag[s]] ||
-                                (ex0_wb_valid && (ex0_wb_tag == iq_src1_tag[s])) ||
-                                (ex1_wb_valid && (ex1_wb_tag == iq_src1_tag[s])) ||
-                                (load0_valid_r && (load0_tag_r == iq_src1_tag[s])) ||
-                                (load1_valid_r && (load1_tag_r == iq_src1_tag[s]));
-            scan_src2_ready_r = !iq_src2_tag_valid[s] || rob_done[iq_src2_tag[s]] ||
-                                (ex0_wb_valid && (ex0_wb_tag == iq_src2_tag[s])) ||
-                                (ex1_wb_valid && (ex1_wb_tag == iq_src2_tag[s])) ||
-                                (load0_valid_r && (load0_tag_r == iq_src2_tag[s])) ||
-                                (load1_valid_r && (load1_tag_r == iq_src2_tag[s]));
+            scan_src1_ready_r = !iq_src1_tag_valid[s] || iq_src1_ready[s] || rob_done[iq_src1_tag[s]] ||
+                                (ex0_issue_ready_valid && (ex0_rob_tag_r == iq_src1_tag[s])) ||
+                                (ex1_issue_ready_valid && (ex1_rob_tag_r == iq_src1_tag[s])) ||
+                                (wb0_issue_ready_valid && (wb0_rob_tag_r == iq_src1_tag[s])) ||
+                                (wb1_issue_ready_valid && (wb1_rob_tag_r == iq_src1_tag[s]));
+            scan_src2_ready_r = !iq_src2_tag_valid[s] || iq_src2_ready[s] || rob_done[iq_src2_tag[s]] ||
+                                (ex0_issue_ready_valid && (ex0_rob_tag_r == iq_src2_tag[s])) ||
+                                (ex1_issue_ready_valid && (ex1_rob_tag_r == iq_src2_tag[s])) ||
+                                (wb0_issue_ready_valid && (wb0_rob_tag_r == iq_src2_tag[s])) ||
+                                (wb1_issue_ready_valid && (wb1_rob_tag_r == iq_src2_tag[s]));
             if (iq_valid[s] && !iq_issued[s] &&
                 !(issue_pipe0_valid_r && (s == issue_pipe_idx0_r)) &&
                 !(issue_pipe1_valid_r && (s == issue_pipe_idx1_r)) &&
                 scan_src1_ready_r && scan_src2_ready_r &&
-                (!iq_is_load[s] || !older_store_blocks_load(iq_rob_tag[s]))) begin
+                (!iq_is_load[s] || iq_mem_ready[s])) begin
                 if (!issue0_sel_r) begin
                     issue0_sel_r = 1'b1;
                     issue_idx0_r = s;
@@ -885,40 +924,56 @@ module riscv_cpu #(
     wire [TAGW-1:0] issue1_s2_tag = iq_src2_tag[issue1_idx];
     wire issue0_s1_ex0_hit = issue0_s1_tv && ex0_wb_valid && (ex0_wb_tag == issue0_s1_tag);
     wire issue0_s1_ex1_hit = issue0_s1_tv && ex1_wb_valid && (ex1_wb_tag == issue0_s1_tag);
-    wire issue0_s1_ld0_hit = issue0_s1_tv && load0_valid_r && (load0_tag_r == issue0_s1_tag);
-    wire issue0_s1_ld1_hit = issue0_s1_tv && load1_valid_r && (load1_tag_r == issue0_s1_tag);
+    wire issue0_s1_ld0_hit = 1'b0;
+    wire issue0_s1_ld1_hit = 1'b0;
+    wire issue0_s1_wb0_hit = issue0_s1_tv && wb0_issue_ready_valid && (wb0_rob_tag_r == issue0_s1_tag);
+    wire issue0_s1_wb1_hit = issue0_s1_tv && wb1_issue_ready_valid && (wb1_rob_tag_r == issue0_s1_tag);
     wire issue0_s2_ex0_hit = issue0_s2_tv && ex0_wb_valid && (ex0_wb_tag == issue0_s2_tag);
     wire issue0_s2_ex1_hit = issue0_s2_tv && ex1_wb_valid && (ex1_wb_tag == issue0_s2_tag);
-    wire issue0_s2_ld0_hit = issue0_s2_tv && load0_valid_r && (load0_tag_r == issue0_s2_tag);
-    wire issue0_s2_ld1_hit = issue0_s2_tv && load1_valid_r && (load1_tag_r == issue0_s2_tag);
+    wire issue0_s2_ld0_hit = 1'b0;
+    wire issue0_s2_ld1_hit = 1'b0;
+    wire issue0_s2_wb0_hit = issue0_s2_tv && wb0_issue_ready_valid && (wb0_rob_tag_r == issue0_s2_tag);
+    wire issue0_s2_wb1_hit = issue0_s2_tv && wb1_issue_ready_valid && (wb1_rob_tag_r == issue0_s2_tag);
     wire issue1_s1_ex0_hit = issue1_s1_tv && ex0_wb_valid && (ex0_wb_tag == issue1_s1_tag);
     wire issue1_s1_ex1_hit = issue1_s1_tv && ex1_wb_valid && (ex1_wb_tag == issue1_s1_tag);
-    wire issue1_s1_ld0_hit = issue1_s1_tv && load0_valid_r && (load0_tag_r == issue1_s1_tag);
-    wire issue1_s1_ld1_hit = issue1_s1_tv && load1_valid_r && (load1_tag_r == issue1_s1_tag);
+    wire issue1_s1_ld0_hit = 1'b0;
+    wire issue1_s1_ld1_hit = 1'b0;
+    wire issue1_s1_wb0_hit = issue1_s1_tv && wb0_issue_ready_valid && (wb0_rob_tag_r == issue1_s1_tag);
+    wire issue1_s1_wb1_hit = issue1_s1_tv && wb1_issue_ready_valid && (wb1_rob_tag_r == issue1_s1_tag);
     wire issue1_s2_ex0_hit = issue1_s2_tv && ex0_wb_valid && (ex0_wb_tag == issue1_s2_tag);
     wire issue1_s2_ex1_hit = issue1_s2_tv && ex1_wb_valid && (ex1_wb_tag == issue1_s2_tag);
-    wire issue1_s2_ld0_hit = issue1_s2_tv && load0_valid_r && (load0_tag_r == issue1_s2_tag);
-    wire issue1_s2_ld1_hit = issue1_s2_tv && load1_valid_r && (load1_tag_r == issue1_s2_tag);
+    wire issue1_s2_ld0_hit = 1'b0;
+    wire issue1_s2_ld1_hit = 1'b0;
+    wire issue1_s2_wb0_hit = issue1_s2_tv && wb0_issue_ready_valid && (wb0_rob_tag_r == issue1_s2_tag);
+    wire issue1_s2_wb1_hit = issue1_s2_tv && wb1_issue_ready_valid && (wb1_rob_tag_r == issue1_s2_tag);
     wire [31:0] issue0_src1 = !issue0_s1_tv ? iq_src1_value[issue0_idx] :
                                (issue0_s1_ex0_hit ? ex0_wb_value :
                                (issue0_s1_ex1_hit ? ex1_wb_value :
                                (issue0_s1_ld0_hit ? load0_value :
-                               (issue0_s1_ld1_hit ? load1_value : rob_value[issue0_s1_tag]))));
+                               (issue0_s1_ld1_hit ? load1_value :
+                               (issue0_s1_wb0_hit ? wb0_value_r :
+                               (issue0_s1_wb1_hit ? wb1_value_r : rob_value[issue0_s1_tag]))))));
     wire [31:0] issue0_src2 = !issue0_s2_tv ? iq_src2_value[issue0_idx] :
                                (issue0_s2_ex0_hit ? ex0_wb_value :
                                (issue0_s2_ex1_hit ? ex1_wb_value :
                                (issue0_s2_ld0_hit ? load0_value :
-                               (issue0_s2_ld1_hit ? load1_value : rob_value[issue0_s2_tag]))));
+                               (issue0_s2_ld1_hit ? load1_value :
+                               (issue0_s2_wb0_hit ? wb0_value_r :
+                               (issue0_s2_wb1_hit ? wb1_value_r : rob_value[issue0_s2_tag]))))));
     wire [31:0] issue1_src1 = !issue1_s1_tv ? iq_src1_value[issue1_idx] :
                                (issue1_s1_ex0_hit ? ex0_wb_value :
                                (issue1_s1_ex1_hit ? ex1_wb_value :
                                (issue1_s1_ld0_hit ? load0_value :
-                               (issue1_s1_ld1_hit ? load1_value : rob_value[issue1_s1_tag]))));
+                               (issue1_s1_ld1_hit ? load1_value :
+                               (issue1_s1_wb0_hit ? wb0_value_r :
+                               (issue1_s1_wb1_hit ? wb1_value_r : rob_value[issue1_s1_tag]))))));
     wire [31:0] issue1_src2 = !issue1_s2_tv ? iq_src2_value[issue1_idx] :
                                (issue1_s2_ex0_hit ? ex0_wb_value :
                                (issue1_s2_ex1_hit ? ex1_wb_value :
                                (issue1_s2_ld0_hit ? load0_value :
-                               (issue1_s2_ld1_hit ? load1_value : rob_value[issue1_s2_tag]))));
+                               (issue1_s2_ld1_hit ? load1_value :
+                               (issue1_s2_wb0_hit ? wb0_value_r :
+                               (issue1_s2_wb1_hit ? wb1_value_r : rob_value[issue1_s2_tag]))))));
     wire [31:0] exec0_src1 = ex0_src1_r;
     wire [31:0] exec0_src2 = ex0_src2_r;
     wire [31:0] exec1_src1 = ex1_src1_r;
@@ -984,19 +1039,21 @@ module riscv_cpu #(
 
     wire ex0_redirect_seen = ex0_valid_r && exec0_redirect;
     wire ex1_redirect_seen = ex1_valid_r && exec1_redirect;
-    wire ex0_redirect_older = ex0_redirect_seen && (!ex1_redirect_seen || (rob_distance(ex0_rob_tag_r) <= rob_distance(ex1_rob_tag_r)));
+    wire ex0_older_or_same_ex1 = (rob_distance(ex0_rob_tag_r) <= rob_distance(ex1_rob_tag_r));
+    wire ex1_older_than_ex0 = (rob_distance(ex1_rob_tag_r) < rob_distance(ex0_rob_tag_r));
+    wire ex0_redirect_older = ex0_redirect_seen && (!ex1_redirect_seen || ex0_older_or_same_ex1);
+    wire ex0_killed_by_current_redirect = ex1_redirect_seen && ex1_older_than_ex0;
+    wire ex1_killed_by_current_redirect = ex0_redirect_seen && ex0_older_or_same_ex1;
     assign ctrl_exec_valid = !core_flush_valid_r && (ex0_redirect_seen || ex1_redirect_seen);
     wire flush_busy = core_flush_valid_r;
     wire [TAGW-1:0] flush_tag = ex0_redirect_older ? ex0_rob_tag_r : ex1_rob_tag_r;
     wire [5:0] flush_distance = rob_distance(flush_tag);
     wire [5:0] flush_keep_rob_count = flush_distance + 6'd1;
     wire [31:0] ctrl_exec_next_pc = ex0_redirect_older ? exec0_ctrl_next_pc : exec1_ctrl_next_pc;
-    wire exec_flush_active = ctrl_exec_valid || core_flush_valid_r;
-    wire [5:0] exec_active_flush_distance = ctrl_exec_valid ? flush_distance : core_flush_distance_r;
-    wire ex0_flush_keep = !exec_flush_active || (rob_distance(ex0_rob_tag_r) <= exec_active_flush_distance);
-    wire ex1_flush_keep = !exec_flush_active || (rob_distance(ex1_rob_tag_r) <= exec_active_flush_distance);
-    wire ex0_accept = ex0_valid_r && ex0_flush_keep;
-    wire ex1_accept = ex1_valid_r && ex1_flush_keep;
+    wire ex0_prior_flush_keep = !core_flush_valid_r || (rob_distance(ex0_rob_tag_r) <= core_flush_distance_r);
+    wire ex1_prior_flush_keep = !core_flush_valid_r || (rob_distance(ex1_rob_tag_r) <= core_flush_distance_r);
+    wire ex0_accept = ex0_valid_r && ex0_prior_flush_keep && !ex0_killed_by_current_redirect;
+    wire ex1_accept = ex1_valid_r && ex1_prior_flush_keep && !ex1_killed_by_current_redirect;
 
     assign ex0_wb_valid = ex0_accept && ex0_dst_valid_r && !exec0_load && !exec0_store;
     assign ex1_wb_valid = ex1_accept && ex1_dst_valid_r && !exec1_load && !exec1_store;
@@ -1138,8 +1195,8 @@ module riscv_cpu #(
         .clk(clk),
         .rst_n(rst_n),
         .update_en(1'b1),
-        .drain0_block(ex0_accept && exec0_load),
-        .drain1_block(ex1_accept && exec1_load),
+        .drain0_block(issue0 && iq_is_load[issue0_idx]),
+        .drain1_block(issue1 && iq_is_load[issue1_idx]),
         .commit0_valid(!halted_r && !flush_busy && commit0_store),
         .commit0_addr(rob_store_addr[rob_head_r]),
         .commit0_data(rob_store_data[rob_head_r]),
@@ -1169,16 +1226,40 @@ module riscv_cpu #(
         .count(sb_count_debug)
     );
 
-    assign data0_bram_wr_en = sb_drain0_fire;
-    assign data1_bram_wr_en = sb_drain1_fire;
+    assign data0_bram_wr_en = sb_wr0_valid_r;
+    assign data1_bram_wr_en = sb_wr1_valid_r;
+    assign data0_bram_wr_addr = sb_wr0_valid_r ? sb_wr0_addr_r : {bitwidth{1'b0}};
+    assign data1_bram_wr_addr = sb_wr1_valid_r ? sb_wr1_addr_r : {bitwidth{1'b0}};
     assign data0_bram_rd_en = ex0_accept && exec0_load;
     assign data1_bram_rd_en = ex1_accept && exec1_load;
-    assign data0_bram_addr = (ex0_accept && exec0_load) ? exec0_mem_addr : (sb_drain0_fire ? sb_drain0_addr : {bitwidth{1'b0}});
-    assign data1_bram_addr = (ex1_accept && exec1_load) ? exec1_mem_addr : (sb_drain1_fire ? sb_drain1_addr : {bitwidth{1'b0}});
-    assign data0_bram_wr_data = sb_drain0_fire ? sb_drain0_data : {bitwidth{1'b0}};
-    assign data1_bram_wr_data = sb_drain1_fire ? sb_drain1_data : {bitwidth{1'b0}};
-    assign data0_bram_wr_byte_mask = sb_drain0_fire ? sb_drain0_mask : 4'b0000;
-    assign data1_bram_wr_byte_mask = sb_drain1_fire ? sb_drain1_mask : 4'b0000;
+    assign data0_bram_addr = (ex0_accept && exec0_load) ? exec0_mem_addr : (sb_wr0_valid_r ? sb_wr0_addr_r : {bitwidth{1'b0}});
+    assign data1_bram_addr = (ex1_accept && exec1_load) ? exec1_mem_addr : (sb_wr1_valid_r ? sb_wr1_addr_r : {bitwidth{1'b0}});
+    assign data0_bram_wr_data = sb_wr0_valid_r ? sb_wr0_data_r : {bitwidth{1'b0}};
+    assign data1_bram_wr_data = sb_wr1_valid_r ? sb_wr1_data_r : {bitwidth{1'b0}};
+    assign data0_bram_wr_byte_mask = sb_wr0_valid_r ? sb_wr0_mask_r : 4'b0000;
+    assign data1_bram_wr_byte_mask = sb_wr1_valid_r ? sb_wr1_mask_r : 4'b0000;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            sb_wr0_valid_r <= 1'b0;
+            sb_wr1_valid_r <= 1'b0;
+            sb_wr0_addr_r <= 32'd0;
+            sb_wr1_addr_r <= 32'd0;
+            sb_wr0_data_r <= 32'd0;
+            sb_wr1_data_r <= 32'd0;
+            sb_wr0_mask_r <= 4'd0;
+            sb_wr1_mask_r <= 4'd0;
+        end else begin
+            sb_wr0_valid_r <= sb_drain0_fire;
+            sb_wr1_valid_r <= sb_drain1_fire;
+            sb_wr0_addr_r <= sb_drain0_addr;
+            sb_wr1_addr_r <= sb_drain1_addr;
+            sb_wr0_data_r <= sb_drain0_data;
+            sb_wr1_data_r <= sb_drain1_data;
+            sb_wr0_mask_r <= sb_drain0_mask;
+            sb_wr1_mask_r <= sb_drain1_mask;
+        end
+    end
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -1229,6 +1310,7 @@ module riscv_cpu #(
             load1_funct3_r <= 3'd0;
             load0_addr_lsb_r <= 2'd0;
             load1_addr_lsb_r <= 2'd0;
+
             ex0_valid_r <= 1'b0;
             ex1_valid_r <= 1'b0;
             ex0_rob_tag_r <= 5'd0;
@@ -1267,6 +1349,22 @@ module riscv_cpu #(
             ex1_predicted_r <= 1'b0;
             ex0_pred_next_pc_r <= 32'd0;
             ex1_pred_next_pc_r <= 32'd0;
+            wb0_valid_r <= 1'b0;
+            wb1_valid_r <= 1'b0;
+            wb0_rob_tag_r <= 5'd0;
+            wb1_rob_tag_r <= 5'd0;
+            wb0_dst_valid_r <= 1'b0;
+            wb1_dst_valid_r <= 1'b0;
+            wb0_is_store_r <= 1'b0;
+            wb1_is_store_r <= 1'b0;
+            wb0_value_r <= 32'd0;
+            wb1_value_r <= 32'd0;
+            wb0_store_addr_r <= 32'd0;
+            wb1_store_addr_r <= 32'd0;
+            wb0_store_data_r <= 32'd0;
+            wb1_store_data_r <= 32'd0;
+            wb0_store_mask_r <= 4'd0;
+            wb1_store_mask_r <= 4'd0;
 
             issue_pipe0_valid_r <= 1'b0;
             issue_pipe1_valid_r <= 1'b0;
@@ -1302,9 +1400,12 @@ module riscv_cpu #(
                 iq_src1_tag_valid[i] <= 1'b0;
                 iq_src1_tag[i] <= 5'd0;
                 iq_src1_value[i] <= 32'd0;
+                iq_src1_ready[i] <= 1'b0;
                 iq_src2_tag_valid[i] <= 1'b0;
                 iq_src2_tag[i] <= 5'd0;
                 iq_src2_value[i] <= 32'd0;
+                iq_src2_ready[i] <= 1'b0;
+                iq_mem_ready[i] <= 1'b0;
                 iq_dst_valid[i] <= 1'b0;
                 iq_is_load[i] <= 1'b0;
                 iq_is_store[i] <= 1'b0;
@@ -1331,8 +1432,33 @@ module riscv_cpu #(
                 rob_done[load1_tag_r] <= 1'b1;
                 rob_value[load1_tag_r] <= load1_value;
             end
+            if (wb0_valid_r) begin
+                rob_done[wb0_rob_tag_r] <= 1'b1;
+                if (wb0_is_store_r) begin
+                    rob_store_addr[wb0_rob_tag_r] <= wb0_store_addr_r;
+                    rob_store_addr_valid[wb0_rob_tag_r] <= 1'b1;
+                    rob_store_data[wb0_rob_tag_r] <= wb0_store_data_r;
+                    rob_store_mask[wb0_rob_tag_r] <= wb0_store_mask_r;
+                end else if (wb0_dst_valid_r) begin
+                    rob_value[wb0_rob_tag_r] <= wb0_value_r;
+                end
+            end
+            if (wb1_valid_r) begin
+                rob_done[wb1_rob_tag_r] <= 1'b1;
+                if (wb1_is_store_r) begin
+                    rob_store_addr[wb1_rob_tag_r] <= wb1_store_addr_r;
+                    rob_store_addr_valid[wb1_rob_tag_r] <= 1'b1;
+                    rob_store_data[wb1_rob_tag_r] <= wb1_store_data_r;
+                    rob_store_mask[wb1_rob_tag_r] <= wb1_store_mask_r;
+                end else if (wb1_dst_valid_r) begin
+                    rob_value[wb1_rob_tag_r] <= wb1_value_r;
+                end
+            end
+
             load0_valid_r <= 1'b0;
             load1_valid_r <= 1'b0;
+            wb0_valid_r <= 1'b0;
+            wb1_valid_r <= 1'b0;
             if (ex0_accept) begin
                 if (exec0_load) begin
                     load0_valid_r <= 1'b1;
@@ -1340,15 +1466,14 @@ module riscv_cpu #(
                     load0_funct3_r <= ex0_funct3_r;
                     load0_addr_lsb_r <= exec0_mem_addr[1:0];
                 end else begin
-                    rob_done[ex0_rob_tag_r] <= 1'b1;
-                    if (exec0_store) begin
-                        rob_store_addr[ex0_rob_tag_r] <= exec0_mem_addr;
-                        rob_store_addr_valid[ex0_rob_tag_r] <= 1'b1;
-                        rob_store_data[ex0_rob_tag_r] <= store_data(exec0_src2, ex0_funct3_r, exec0_mem_addr[1:0]);
-                        rob_store_mask[ex0_rob_tag_r] <= store_mask(ex0_funct3_r, exec0_mem_addr[1:0]);
-                    end else if (ex0_dst_valid_r) begin
-                        rob_value[ex0_rob_tag_r] <= exec0_result;
-                    end
+                    wb0_valid_r <= 1'b1;
+                    wb0_rob_tag_r <= ex0_rob_tag_r;
+                    wb0_dst_valid_r <= ex0_dst_valid_r;
+                    wb0_is_store_r <= exec0_store;
+                    wb0_value_r <= exec0_result;
+                    wb0_store_addr_r <= exec0_mem_addr;
+                    wb0_store_data_r <= store_data(exec0_src2, ex0_funct3_r, exec0_mem_addr[1:0]);
+                    wb0_store_mask_r <= store_mask(ex0_funct3_r, exec0_mem_addr[1:0]);
                 end
             end
 
@@ -1359,15 +1484,40 @@ module riscv_cpu #(
                     load1_funct3_r <= ex1_funct3_r;
                     load1_addr_lsb_r <= exec1_mem_addr[1:0];
                 end else begin
-                    rob_done[ex1_rob_tag_r] <= 1'b1;
-                    if (exec1_store) begin
-                        rob_store_addr[ex1_rob_tag_r] <= exec1_mem_addr;
-                        rob_store_addr_valid[ex1_rob_tag_r] <= 1'b1;
-                        rob_store_data[ex1_rob_tag_r] <= store_data(exec1_src2, ex1_funct3_r, exec1_mem_addr[1:0]);
-                        rob_store_mask[ex1_rob_tag_r] <= store_mask(ex1_funct3_r, exec1_mem_addr[1:0]);
-                    end else if (ex1_dst_valid_r) begin
-                        rob_value[ex1_rob_tag_r] <= exec1_result;
+                    wb1_valid_r <= 1'b1;
+                    wb1_rob_tag_r <= ex1_rob_tag_r;
+                    wb1_dst_valid_r <= ex1_dst_valid_r;
+                    wb1_is_store_r <= exec1_store;
+                    wb1_value_r <= exec1_result;
+                    wb1_store_addr_r <= exec1_mem_addr;
+                    wb1_store_data_r <= store_data(exec1_src2, ex1_funct3_r, exec1_mem_addr[1:0]);
+                    wb1_store_mask_r <= store_mask(ex1_funct3_r, exec1_mem_addr[1:0]);
+                end
+            end
+
+            for (q = 0; q < IQ_SIZE; q = q + 1) begin
+                if (iq_valid[q]) begin
+                    if (iq_src1_tag_valid[q] && !iq_src1_ready[q]) begin
+                        if (rob_done[iq_src1_tag[q]] ||
+                            (ex0_issue_ready_valid && (ex0_rob_tag_r == iq_src1_tag[q])) ||
+                            (ex1_issue_ready_valid && (ex1_rob_tag_r == iq_src1_tag[q])) ||
+                            (wb0_issue_ready_valid && (wb0_rob_tag_r == iq_src1_tag[q])) ||
+                            (wb1_issue_ready_valid && (wb1_rob_tag_r == iq_src1_tag[q]))) begin
+                            iq_src1_ready[q] <= 1'b1;
+                        end
                     end
+                    if (iq_src2_tag_valid[q] && !iq_src2_ready[q]) begin
+                        if (rob_done[iq_src2_tag[q]] ||
+                            (ex0_issue_ready_valid && (ex0_rob_tag_r == iq_src2_tag[q])) ||
+                            (ex1_issue_ready_valid && (ex1_rob_tag_r == iq_src2_tag[q])) ||
+                            (wb0_issue_ready_valid && (wb0_rob_tag_r == iq_src2_tag[q])) ||
+                            (wb1_issue_ready_valid && (wb1_rob_tag_r == iq_src2_tag[q]))) begin
+                            iq_src2_ready[q] <= 1'b1;
+                        end
+                    end
+                end
+                if (iq_is_load[q] && !iq_mem_ready[q] && !older_store_blocks_load(iq_rob_tag[q])) begin
+                    iq_mem_ready[q] <= 1'b1;
                 end
             end
 
@@ -1390,6 +1540,9 @@ module riscv_cpu #(
             if (issue0) begin
                 iq_valid[issue0_idx] <= 1'b0;
                 iq_issued[issue0_idx] <= 1'b1;
+                iq_src1_ready[issue0_idx] <= 1'b0;
+                iq_src2_ready[issue0_idx] <= 1'b0;
+                iq_mem_ready[issue0_idx] <= 1'b0;
                 ex0_valid_r <= 1'b1;
                 ex0_rob_tag_r <= iq_rob_tag[issue0_idx];
                 ex0_pc_r <= iq_pc[issue0_idx];
@@ -1416,6 +1569,9 @@ module riscv_cpu #(
             if (issue1) begin
                 iq_valid[issue1_idx] <= 1'b0;
                 iq_issued[issue1_idx] <= 1'b1;
+                iq_src1_ready[issue1_idx] <= 1'b0;
+                iq_src2_ready[issue1_idx] <= 1'b0;
+                iq_mem_ready[issue1_idx] <= 1'b0;
                 ex1_valid_r <= 1'b1;
                 ex1_rob_tag_r <= iq_rob_tag[issue1_idx];
                 ex1_pc_r <= iq_pc[issue1_idx];
@@ -1567,6 +1723,9 @@ module riscv_cpu #(
                     if (iq_valid[r] && (rob_distance(iq_rob_tag[r]) > core_flush_distance_r)) begin
                         iq_valid[r] <= 1'b0;
                         iq_issued[r] <= 1'b0;
+                        iq_src1_ready[r] <= 1'b0;
+                        iq_src2_ready[r] <= 1'b0;
+                        iq_mem_ready[r] <= 1'b0;
                     end
                 end
                 rob_tail_r <= core_flush_tag_r + 5'd1;
